@@ -14,3 +14,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "ResonaPlugins"
 include(":neural-lyrics")
+include(":stem-engine")

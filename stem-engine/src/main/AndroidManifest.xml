@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <queries>
+        <package android:name="com.aidj.app" />
+        <package android:name="com.aidj.plugin.neurallyrics" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <activity
+            android:name=".PluginInfoActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".StemEngineService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.aidj.app.PLUGIN_SERVICE" />
+            </intent-filter>
+            <meta-data android:name="com.aidj.plugin.id" android:value="stem_engine" />
+            <meta-data android:name="com.aidj.plugin.name" android:value="Resona Stem Engine" />
+            <meta-data android:name="com.aidj.plugin.description" android:value="Offline MDX-Net vocal &amp; instrumental stem separation (Fast + HQ) for karaoke, Neural Lyrics &amp; DJ transitions." />
+            <meta-data android:name="com.aidj.plugin.capabilities" android:value="stem_separation" />
+            <meta-data android:name="com.aidj.plugin.api_version" android:value="1" />
+        </service>
+
+        <provider
+            android:name=".StemFileProvider"
+            android:authorities="com.aidj.plugin.stems.files"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

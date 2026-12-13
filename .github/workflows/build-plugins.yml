@@ -83,3 +83,181 @@ jobs:
             - **Size:** ${{ steps.pkg.outputs.size }}
             - **SHA-256:** `${{ steps.pkg.outputs.sha }}`
           files: ${{ steps.pkg.outputs.apk }}
+
+  build-stem-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Cache packed MDX-Net models
+        id: cache-stems
+        uses: actions/cache@v4
+        with:
+          path: stem-engine/src/main/assets/models
+          key: stem-engine-models-fp16w-v1
+
+      - name: Download, FP16-pack & smoke-test MDX-Net models (Fast + HQ)
+        if: steps.cache-stems.outputs.cache-hit != 'true'
+        run: |
+          pip install --quiet onnx onnxruntime numpy
+          python3 - <<'PYEOF'
+          import json, os, urllib.request
+          from pathlib import Path
+          import numpy as np
+          import onnx
+          from onnx import TensorProto, helper, numpy_helper
+          import onnxruntime as ort
+
+          out_dir = Path("stem-engine/src/main/assets/models")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          tmp_dir = Path("/tmp/mdx_raw")
+          tmp_dir.mkdir(parents=True, exist_ok=True)
+
+          # Try fetching official UVR model_data.json as fallback metadata
+          uvr_meta = {}
+          try:
+              url = "https://raw.githubusercontent.com/Anjok07/ultimatevocalremovergui/master/models/MDX_Net_Models/model_data/model_data.json"
+              with urllib.request.urlopen(url, timeout=20) as r:
+                  uvr_meta = json.loads(r.read().decode("utf-8"))
+          except Exception as e:
+              print("UVR model_data.json optional fetch skipped:", e)
+
+          def download(fname):
+              dst = tmp_dir / fname
+              urls = [
+                  f"https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/{fname}",
+                  f"https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/{fname}",
+              ]
+              for u in urls:
+                  try:
+                      print("Downloading", u)
+                      urllib.request.urlretrieve(u, dst)
+                      if dst.stat().st_size > 1_000_000:
+                          return dst
+                  except Exception as e:
+                      print("Fallback from", u, e)
+              raise RuntimeError(f"Failed to download {fname}")
+
+          def pack_weights_fp16(model):
+              g = model.graph
+              graph_inputs = {i.name for i in g.input}
+              cast_nodes = []
+              rename = {}
+              for idx, init in enumerate(list(g.initializer)):
+                  if init.data_type != TensorProto.FLOAT or init.name in graph_inputs:
+                      continue
+                  arr = numpy_helper.to_array(init)
+                  if arr.size < 4096:
+                      continue
+                  if not np.isfinite(arr).all() or np.max(np.abs(arr)) > 60000.0:
+                      continue
+                  fp16_name = f"{init.name}__f16"
+                  new_init = numpy_helper.from_array(arr.astype(np.float16), name=fp16_name)
+                  g.initializer.remove(init)
+                  g.initializer.append(new_init)
+                  cast_nodes.append(helper.make_node("Cast", [fp16_name], [init.name], to=TensorProto.FLOAT, name=f"cast_w_{idx}"))
+              for node in reversed(cast_nodes):
+                  g.node.insert(0, node)
+              return model
+
+          specs = [
+              ("fast", "Fast (UVR MDX-Net 1)", "UVR_MDXNET_1_9703.onnx", "fast.onnx", {"n_fft": 6144, "hop": 1024, "compensate": 1.035, "primary_stem": "Vocals"}),
+              ("hq",   "HQ (UVR Voc FT)",      "UVR-MDX-NET-Voc_FT.onnx", "hq.onnx", {"n_fft": 7680, "hop": 1024, "compensate": 1.021, "primary_stem": "Vocals"}),
+          ]
+
+          manifest = []
+          for mid, label, src_name, dst_name, defaults in specs:
+              raw_path = download(src_name)
+              model = onnx.load(str(raw_path))
+              props = {p.key: p.value for p in model.metadata_props}
+              print(f"[{mid}] metadata_props:", props)
+
+              inp = model.graph.input[0]
+              dims = [d.dim_value for d in inp.type.tensor_type.shape.dim]
+              dim_f = int(props.get("dim_f", dims[2] if len(dims) >= 4 and dims[2] > 0 else 3072))
+              dim_t = int(props.get("dim_t", dims[3] if len(dims) >= 4 and dims[3] > 0 else 256))
+              n_fft = int(props.get("n_fft", defaults["n_fft"]))
+              hop = int(props.get("hop_length", props.get("hop", defaults["hop"])))
+              comp = float(props.get("compensate", defaults["compensate"]))
+              stem = str(props.get("primary_stem", defaults["primary_stem"]))
+
+              model = pack_weights_fp16(model)
+              out_path = out_dir / dst_name
+              onnx.save(model, str(out_path))
+              size_mb = round(out_path.stat().st_size / (1024 * 1024), 2)
+
+              # Smoke test on CPUExecutionProvider
+              sess = ort.InferenceSession(str(out_path), providers=["CPUExecutionProvider"])
+              iname = sess.get_inputs()[0].name
+              dummy = np.zeros((1, 4, dim_f, dim_t), dtype=np.float32)
+              out = sess.run(None, {iname: dummy})[0]
+              assert out.shape == (1, 4, dim_f, dim_t), f"Unexpected shape {out.shape}"
+              assert np.isfinite(out).all(), "Non-finite output in smoke test"
+              print(f"OK [{mid}] {dst_name} ({size_mb} MB) shape={out.shape} n_fft={n_fft} stem={stem} comp={comp}")
+
+              manifest.append({
+                  "id": mid, "label": label, "file": dst_name,
+                  "n_fft": n_fft, "hop": hop, "dim_f": dim_f, "dim_t": dim_t,
+                  "compensate": comp, "primary_stem": stem, "size_mb": size_mb
+              })
+
+          (out_dir / "manifest.json").write_text(json.dumps({"models": manifest}, indent=2), "utf-8")
+          PYEOF
+          ls -lh stem-engine/src/main/assets/models/
+
+      - name: Decode release keystore (optional)
+        env:
+          PLUGIN_KEYSTORE_B64: ${{ secrets.PLUGIN_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$PLUGIN_KEYSTORE_B64" ]; then
+            echo "$PLUGIN_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/plugin.jks"
+            echo "PLUGIN_KEYSTORE_PATH=$RUNNER_TEMP/plugin.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Stem Engine APK
+        env:
+          PLUGIN_KEYSTORE_PASS: ${{ secrets.PLUGIN_KEYSTORE_PASS }}
+          PLUGIN_KEY_ALIAS: ${{ secrets.PLUGIN_KEY_ALIAS }}
+          PLUGIN_KEY_PASS: ${{ secrets.PLUGIN_KEY_PASS }}
+        run: |
+          gradle :stem-engine:assembleRelease --no-daemon
+
+      - name: Prepare release asset
+        id: pkg
+        run: |
+          VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' stem-engine/build.gradle.kts)
+          APK="Resona-StemEngine-v${VER}.apk"
+          cp stem-engine/build/outputs/apk/release/stem-engine-release*.apk "$APK"
+          SHA=$(sha256sum "$APK" | awk '{print $1}')
+          SIZE=$(du -h "$APK" | awk '{print $1}')
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "Built $APK ($SIZE) SHA256=$SHA"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: stem-engine-v${{ steps.pkg.outputs.ver }}
+          name: Resona Stem Engine v${{ steps.pkg.outputs.ver }}
+          body: |
+            Companion APK plugin for **Resona** (Plugin API v1).
+            - **Fast (UVR MDX-Net 1):** quick vocal/instrumental split for mobile CPU & DJ transitions
+            - **HQ (UVR Voc FT):** high-precision vocal separation for karaoke & Neural Lyrics
+            - **Size:** ${{ steps.pkg.outputs.size }}
+            - **SHA-256:** `${{ steps.pkg.outputs.sha }}`
+          files: ${{ steps.pkg.outputs.apk }}
