@@ -39,10 +39,13 @@ jobs:
           ls -lh neural-lyrics/src/main/assets/models/
 
       - name: Decode release keystore (optional)
-        if: ${{ secrets.PLUGIN_KEYSTORE_B64 != '' }}
+        env:
+          PLUGIN_KEYSTORE_B64: ${{ secrets.PLUGIN_KEYSTORE_B64 }}
         run: |
-          echo "${{ secrets.PLUGIN_KEYSTORE_B64 }}" | base64 -d > "$RUNNER_TEMP/plugin.jks"
-          echo "PLUGIN_KEYSTORE_PATH=$RUNNER_TEMP/plugin.jks" >> "$GITHUB_ENV"
+          if [ -n "$PLUGIN_KEYSTORE_B64" ]; then
+            echo "$PLUGIN_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/plugin.jks"
+            echo "PLUGIN_KEYSTORE_PATH=$RUNNER_TEMP/plugin.jks" >> "$GITHUB_ENV"
+          fi
 
       - name: Build Neural Lyrics APK
         env:
