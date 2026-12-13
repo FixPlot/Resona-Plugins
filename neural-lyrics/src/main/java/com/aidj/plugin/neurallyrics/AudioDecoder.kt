@@ -25,7 +25,7 @@ object AudioDecoder {
 
     fun decodeTo16kVocalMono(ctx: Context, uri: Uri): FloatArray = decodeTo16kVocalPair(ctx, uri).vocal
 
-    fun decodeTo16kVocalPair(ctx: Context, uri: Uri): DecodedAudio {
+    fun decodeTo16kVocalPair(ctx: Context, uri: Uri, isIsolatedVocal: Boolean = false): DecodedAudio {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -50,7 +50,7 @@ object AudioDecoder {
             val durUs = if (format.containsKey(MediaFormat.KEY_DURATION)) format.getLong(MediaFormat.KEY_DURATION) else 0L
             val estSamples = ((durUs / 1_000_000.0) * TARGET_SR).toInt().coerceIn(TARGET_SR * 10, MAX_SAMPLES)
             var mid = FloatArray(estSamples)
-            var side: FloatArray? = if (ch >= 2) FloatArray(estSamples) else null
+            var side: FloatArray? = if (!isIsolatedVocal && ch >= 2) FloatArray(estSamples) else null
             var outLen = 0
 
             codec = MediaCodec.createDecoderByType(mime).apply {
@@ -65,7 +65,7 @@ object AudioDecoder {
             var lpfAlpha = 0.4
             fun updateFilters(sr: Int) {
                 val safeSr = sr.coerceAtLeast(8000)
-                val w0 = 2.0 * PI * 160.0 / safeSr
+                val w0 = 2.0 * PI * (if (isIsolatedVocal) 80.0 else 160.0) / safeSr
                 val c = cos(w0); val alpha = sin(w0) / sqrt(2.0)
                 val a0 = 1.0 + alpha
                 hpfB0 = ((1.0 + c) * 0.5) / a0
@@ -76,7 +76,7 @@ object AudioDecoder {
                 z1m = 0.0; z2m = 0.0; lpfM = 0.0
                 z1s = 0.0; z2s = 0.0; lpfS = 0.0
                 val rc = 2.0 * PI * 4600.0
-                lpfAlpha = rc / (rc + sr.coerceAtLeast(16000))
+                lpfAlpha = if (isIsolatedVocal) 1.0 else rc / (rc + sr.coerceAtLeast(16000))
             }
             updateFilters(srcSr)
 

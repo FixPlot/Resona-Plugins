@@ -107,14 +107,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: stem-engine/src/main/assets/models
-          key: stem-engine-models-fp16w-v1
+          key: stem-engine-models-fp16w-v2
 
       - name: Download, FP16-pack & smoke-test MDX-Net models (Fast + HQ)
         if: steps.cache-stems.outputs.cache-hit != 'true'
         run: |
           pip install --quiet onnx onnxruntime numpy
           python3 - <<'PYEOF'
-          import json, os, urllib.request
+          import hashlib, json, os, urllib.request
           from pathlib import Path
           import numpy as np
           import onnx
@@ -175,24 +175,29 @@ jobs:
 
           specs = [
               ("fast", "Fast (UVR MDX-Net 1)", "UVR_MDXNET_1_9703.onnx", "fast.onnx", {"n_fft": 6144, "hop": 1024, "compensate": 1.035, "primary_stem": "Vocals"}),
-              ("hq",   "HQ (UVR Voc FT)",      "UVR-MDX-NET-Voc_FT.onnx", "hq.onnx", {"n_fft": 7680, "hop": 1024, "compensate": 1.021, "primary_stem": "Vocals"}),
+              ("hq",   "HQ (UVR Voc FT)",      "UVR-MDX-NET-Voc_FT.onnx", "hq.onnx", {"n_fft": 6144, "hop": 1024, "compensate": 1.035, "primary_stem": "Vocals"}),
           ]
 
           manifest = []
           for mid, label, src_name, dst_name, defaults in specs:
               raw_path = download(src_name)
+              with open(raw_path, "rb") as rf:
+                  try: rf.seek(-10000 * 1024, os.SEEK_END)
+                  except OSError: rf.seek(0)
+                  uvr_md5 = hashlib.md5(rf.read()).hexdigest()
+              uvr_e = uvr_meta.get(uvr_md5, {})
               model = onnx.load(str(raw_path))
               props = {p.key: p.value for p in model.metadata_props}
-              print(f"[{mid}] metadata_props:", props)
+              print(f"[{mid}] uvr_md5={uvr_md5} uvr_meta={uvr_e} props={props}")
 
               inp = model.graph.input[0]
               dims = [d.dim_value for d in inp.type.tensor_type.shape.dim]
-              dim_f = int(props.get("dim_f", dims[2] if len(dims) >= 4 and dims[2] > 0 else 3072))
-              dim_t = int(props.get("dim_t", dims[3] if len(dims) >= 4 and dims[3] > 0 else 256))
-              n_fft = int(props.get("n_fft", defaults["n_fft"]))
+              dim_f = int(dims[2] if len(dims) >= 4 and dims[2] > 0 else uvr_e.get("mdx_dim_f_set", props.get("dim_f", 3072)))
+              dim_t = int(dims[3] if len(dims) >= 4 and dims[3] > 0 else (2 ** int(uvr_e["mdx_dim_t_set"]) if "mdx_dim_t_set" in uvr_e else props.get("dim_t", 256)))
+              n_fft = int(uvr_e.get("mdx_n_fft_scale_set", props.get("n_fft", defaults["n_fft"])))
               hop = int(props.get("hop_length", props.get("hop", defaults["hop"])))
-              comp = float(props.get("compensate", defaults["compensate"]))
-              stem = str(props.get("primary_stem", defaults["primary_stem"]))
+              comp = float(uvr_e.get("compensate", props.get("compensate", defaults["compensate"])))
+              stem = str(uvr_e.get("primary_stem", props.get("primary_stem", defaults["primary_stem"])))
 
               model = pack_weights_fp16(model)
               out_path = out_dir / dst_name

@@ -64,6 +64,7 @@ object NeuralLyricsEngine {
         lyricsJsonRaw: String,
         durationMs: Long,
         artistTag: String = "",
+        isIsolatedVocal: Boolean = false,
         onProgress: (Float) -> Unit
     ): String {
         val root = JSONObject(lyricsJsonRaw)
@@ -72,7 +73,7 @@ object NeuralLyricsEngine {
         if (rawLines.isEmpty()) error("Empty lyrics")
 
         onProgress(0.05f)
-        val decoded = AudioDecoder.decodeTo16kVocalPair(ctx, audioUri)
+        val decoded = AudioDecoder.decodeTo16kVocalPair(ctx, audioUri, isIsolatedVocal)
         val audio = decoded.vocal
         val rawMid = decoded.rawMid
         if (audio.size < AudioDecoder.TARGET_SR) error("Audio too short")
@@ -382,6 +383,8 @@ object NeuralLyricsEngine {
         val usedDspGuide = hasLineTimings && rawLines.any { (it.optJSONArray("sy")?.length() ?: 0) > 0 }
         val baseSrc = root.optString("src", "").replace(Regex("\\s*·\\s*(Neural|Forced Align).*$"), "").trim()
         val tag = when {
+            isIsolatedVocal && duetApplied -> "Neural Stem + Duet"
+            isIsolatedVocal -> "Neural Stem"
             usedDspGuide && duetApplied -> "Neural Hybrid + Duet"
             usedDspGuide -> "Neural Hybrid"
             duetApplied -> "Neural CTC + Duet"
