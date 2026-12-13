@@ -119,7 +119,7 @@ object NeuralLyricsEngine {
                 val tailMax = if (!nextIsInterlude && nextCap > baseStart + 200L && (rawEnd <= baseStart + 250L || nextCap - rawEnd < 350L)) {
                     val next2Start = if (rPos + 2 < realIndices.size) rawLines[realIndices[rPos + 2]].optLong("s", -1L) else -1L
                     val nextLineSpan = if (next2Start > nextCap + 250L) (next2Start - nextCap) else 2400L
-                    val allowedOverlap = (nextLineSpan * 55L / 100L).coerceIn(320L, 1050L)
+                    val allowedOverlap = (nextLineSpan * 30L / 100L).coerceIn(180L, 420L)
                     min(trackDurMs, max(safeHardMax, nextCap + allowedOverlap))
                 } else safeHardMax
                 bounds[pos] = Triple(baseStart, baseEnd, safeHardMax)
@@ -159,7 +159,7 @@ object NeuralLyricsEngine {
                 val prevFloor = if (prevLineStartMs >= 0L) min(prevLineEndMs, max(prevLineStartMs + 120L, baseStart - 30L)) else 0L
                 val hardMin = max(prevFloor, max(0L, baseStart - 140L)).coerceAtMost(max(0L, hardMax - 80L))
                 val winStartSec = max(0.0, max(prevFloor, baseStart - 220L) / 1000.0)
-                val winEndSec = min(audioDurMs / 1000.0, (tailMax + 140L) / 1000.0)
+                val winEndSec = min(audioDurMs / 1000.0, (hardMax + 140L) / 1000.0)
                 val reg = regions.firstOrNull { winStartSec >= it.startSec - 0.15 && winStartSec < it.endSec }
 
                 val words = if (reg != null && winEndSec > winStartSec + 0.12) {
@@ -323,24 +323,19 @@ object NeuralLyricsEngine {
                 }
             }
             if (goodCount > 0 && !isVocalization(w)) {
-                val isLastW = i == displayWords.lastIndex
-                val wordCap = if (isLastW) max(hardMaxMs, tailMaxMs) else hardMaxMs
                 val cs = sMs.clamp(hardMinMs, hardMaxMs)
-                var ce = eMs.clamp(cs, wordCap)
-                if (isLastW && ce > hardMaxMs && audio != null) {
-                    ce = trimSilentOverlapTail(cs, hardMaxMs, ce, audio)
-                }
+                val ce = eMs.clamp(cs, hardMaxMs)
                 val dur = ce - cs
                 val minExpected = if (w.length >= 8) 65L else 25L
                 val maxExpected = when {
-                    isLastW -> if (wordCap > hardMaxMs) 4200L else 3500L
+                    i == displayWords.lastIndex -> 3500L
                     w.length <= 2 -> 750L
                     w.length <= 4 -> 1150L
                     else -> 2000L
                 }
                 if (dur in minExpected..maxExpected && cs >= lastGoodEnd - 40L) {
                     val ns = max(cs, lastGoodEnd)
-                    val ne = max(ns + 40L, ce).coerceAtMost(wordCap)
+                    val ne = max(ns + 40L, ce).coerceAtMost(hardMaxMs)
                     if (ne > ns + 25L) { rawRanges[i] = ns to ne; lastGoodEnd = ne }
                 }
             }
@@ -421,6 +416,10 @@ object NeuralLyricsEngine {
             }
         }
 
+        if (audio != null && tailMaxMs > hardMaxMs + 100L) {
+            extendSustainedTail(displayWords, filled, hardMaxMs, tailMaxMs, audio)
+        }
+
         val out = ArrayList<JSONObject>(displayWords.size * 2)
         var prevEnd = hardMinMs
         for (wi in displayWords.indices) {
@@ -454,13 +453,32 @@ object NeuralLyricsEngine {
         return out
     }
 
-    private fun trimSilentOverlapTail(wordStartMs: Long, hardMaxMs: Long, rawEndMs: Long, audio: FloatArray): Long {
+    private fun extendSustainedTail(
+        words: List<String>,
+        filled: Array<Pair<Long, Long>>,
+        hardMaxMs: Long,
+        tailMaxMs: Long,
+        audio: FloatArray
+    ) {
+        val lastIdx = words.lastIndex
+        val lastWord = words[lastIdx].trim()
+        if (lastWord.endsWith(")") || lastWord.endsWith("]")) return
+        if (lastWord.none { it.lowercaseChar() in VOWELS }) return
+        val (wS, wE) = filled[lastIdx]
+        // Only extend genuinely held final words that push right against the line boundary
+        if (wE - wS < 460L || hardMaxMs - wE > 70L) return
+
+        val capEnd = min(tailMaxMs, hardMaxMs + 420L)
+        if (capEnd <= wE + 60L) return
+
         val sr = AudioDecoder.TARGET_SR
         val hop = 320 // 20 ms
-        val sIdx = ((wordStartMs * sr) / 1000L).toInt().coerceIn(0, audio.size)
-        val eIdx = ((rawEndMs * sr) / 1000L).toInt().coerceIn(sIdx, audio.size)
+        val winStart = max(wS, wE - 240L)
+        val sIdx = ((winStart * sr) / 1000L).toInt().coerceIn(0, audio.size)
+        val eIdx = ((capEnd * sr) / 1000L).toInt().coerceIn(sIdx, audio.size)
         val nF = (eIdx - sIdx) / hop
-        if (nF < 6) return hardMaxMs
+        if (nF < 8) return
+
         val rms = FloatArray(nF)
         for (f in 0 until nF) {
             var sum = 0.0
@@ -468,23 +486,27 @@ object NeuralLyricsEngine {
             for (k in 0 until hop) { val v = audio[base + k]; sum += v * v }
             rms[f] = kotlin.math.sqrt(sum / hop).toFloat()
         }
-        val splitF = (((hardMaxMs - wordStartMs) / 20L).toInt()).coerceIn(1, nF - 1)
-        var bodyPeak = 0f
-        for (f in 0 until splitF) if (rms[f] > bodyPeak) bodyPeak = rms[f]
-        if (bodyPeak < 1e-4f) return hardMaxMs
-        val thr = bodyPeak * 0.17f
-        var silentRun = 0
-        var lastLoud = splitF - 1
-        for (f in splitF until nF) {
-            if (rms[f] >= thr) {
-                lastLoud = f
-                silentRun = 0
+        val bndF = (((wE - winStart) / 20L).toInt()).coerceIn(3, nF - 2)
+        var bndRef = 0f
+        for (f in (bndF - 3) until bndF) bndRef += rms[f]
+        bndRef /= 3f
+        if (bndRef < 1e-4f) return
+
+        // Require continuous strong vocal energy (>=52% of boundary level) without any breath dip
+        val holdThr = bndRef * 0.52f
+        var lastHold = bndF - 1
+        var dipRun = 0
+        for (f in bndF until nF) {
+            if (rms[f] >= holdThr) {
+                lastHold = f
+                dipRun = 0
             } else {
-                silentRun++
-                if (silentRun >= 4) break // >= 80 ms gap => word already ended
+                dipRun++
+                if (dipRun >= 2) break // >= 40 ms dip => vocal ended or new phrase attacked
             }
         }
-        return (wordStartMs + (lastLoud + 1) * 20L).clamp(hardMaxMs, rawEndMs)
+        val newEnd = (winStart + (lastHold + 1) * 20L).clamp(wE, capEnd)
+        if (newEnd > wE + 60L) filled[lastIdx] = wS to newEnd
     }
 
     private fun alignLineByVocalEnergy(

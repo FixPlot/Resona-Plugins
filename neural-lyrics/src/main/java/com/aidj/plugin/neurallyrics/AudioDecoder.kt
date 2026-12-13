@@ -229,9 +229,9 @@ object AudioDecoder {
             for (k in 0..half) {
                 val mp = mRe[k] * mRe[k] + mIm[k] * mIm[k]
                 val sp = sRe[k] * sRe[k] + sIm[k] * sIm[k]
-                val sideSub = if (k <= 77) 0.55f else 0.25f
-                val floorG = if (k <= 77) 0.38f else 0.55f
-                val g = ((mp - sideSub * sp) / (mp + 0.20f * sp + 1e-9f)).coerceIn(floorG, 1.0f)
+                val sideSub = if (k <= 83) 0.72f else 0.38f
+                val floorG = if (k <= 83) 0.28f else 0.44f
+                val g = ((mp - sideSub * sp) / (mp + 0.18f * sp + 1e-9f)).coerceIn(floorG, 1.0f)
                 mRe[k] *= g; mIm[k] *= g
                 if (k in 1 until half) {
                     mRe[STFT_N - k] = mRe[k]; mIm[STFT_N - k] = -mIm[k]
