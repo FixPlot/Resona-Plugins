@@ -184,8 +184,8 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
             return FloatArray(v.size) { v[it] * inv }
         }
 
-        // Fast probe: exits quickly on solo tracks; denser probe on tagged collabs
-        val probeCount = min(valid.size, if (looksLikeCollab) 10 else 6)
+        // Fast probe: exits quickly on solo tracks
+        val probeCount = min(valid.size, if (looksLikeCollab) 8 else 6)
         val probeIdx = LinkedHashSet<Int>()
         for (k in 0 until probeCount) {
             val idx = if (probeCount <= 1) 0 else (k * (valid.size - 1)) / (probeCount - 1)
@@ -206,11 +206,11 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
                 if (sim < probeMinSim) probeMinSim = sim
             }
         }
-        val probeGate = if (looksLikeCollab) 0.68f else 0.36f
+        val probeGate = if (looksLikeCollab) 0.56f else 0.36f
         if (probeMinSim > probeGate) return emptySet()
 
-        // Embed all valid lines (up to 60 evenly sampled) so no singer lines get skipped
-        val maxEmbeds = 60
+        // Embed up to 26 evenly sampled lines (~2.3x faster than 60)
+        val maxEmbeds = 26
         if (valid.size <= maxEmbeds) {
             for ((lineIdx, span) in valid) {
                 if (lineIdx !in embMap) {
@@ -256,10 +256,10 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
 
         val count0 = assign.count { it == 0 }
         val count1 = assign.size - count0
-        val minCluster = max(2, (embs.size * 0.14).toInt())
+        val minCluster = max(3, (embs.size * 0.18).toInt())
         if (count0 < minCluster || count1 < minCluster) return emptySet()
 
-        val maxCentroidSim = if (looksLikeCollab) 0.72f else 0.44f
+        val maxCentroidSim = if (looksLikeCollab) 0.58f else 0.44f
         if (dot(c0, c1) > maxCentroidSim) return emptySet()
 
         var intra = 0.0; var inter = 0.0
@@ -268,24 +268,51 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
             val d0 = dot(e, c0); val d1 = dot(e, c1)
             if (assign[i] == 0) { intra += d0; inter += d1 } else { intra += d1; inter += d0 }
         }
-        val minSepGap = if (looksLikeCollab) 0.10 else 0.22
-        if ((intra - inter) / embs.size < minSepGap) return emptySet()
+        val sepGap = (intra - inter) / embs.size
+        val minSepGap = if (looksLikeCollab) 0.16 else 0.24
+        if (sepGap < minSepGap) return emptySet()
+
+        val minClId = if (count0 <= count1) 0 else 1
+        var maxRun = 0; var curRun = 0
+        for (cl in assign) {
+            if (cl == minClId) { curRun++; if (curRun > maxRun) maxRun = curRun } else curRun = 0
+        }
+        if (maxRun < 2 && sepGap < 0.26) return emptySet()
 
         val leftCluster = assign[0]
         val smoothed = assign.copyOf()
-        for (i in 1 until smoothed.lastIndex) {
-            if (smoothed[i - 1] == smoothed[i + 1] && smoothed[i] != smoothed[i - 1]) {
-                val margin = abs(dot(embs[i].second, c0) - dot(embs[i].second, c1))
-                if (margin < 0.14f) smoothed[i] = smoothed[i - 1]
+        repeat(2) {
+            for (i in 1 until smoothed.lastIndex) {
+                if (smoothed[i - 1] == smoothed[i + 1] && smoothed[i] != smoothed[i - 1]) {
+                    val margin = abs(dot(embs[i].second, c0) - dot(embs[i].second, c1))
+                    if (margin < 0.22f) smoothed[i] = smoothed[i - 1]
+                }
             }
         }
         val clusterByLine = HashMap<Int, Int>(embs.size * 2)
         for (i in embs.indices) clusterByLine[embs[i].first] = smoothed[i]
         val rightSet = HashSet<Int>()
-        var lastCl = leftCluster
-        for ((lineIdx, _) in valid) {
-            val cl = clusterByLine[lineIdx] ?: lastCl
-            lastCl = cl
+        for (vi in valid.indices) {
+            val (lineIdx, span) = valid[vi]
+            val cl = clusterByLine[lineIdx] ?: run {
+                var pCl = -1; var pDist = Long.MAX_VALUE
+                for (k in vi - 1 downTo 0) {
+                    val c = clusterByLine[valid[k].first]
+                    if (c != null) { pCl = c; pDist = abs(span.first - valid[k].second.first); break }
+                }
+                var nCl = -1; var nDist = Long.MAX_VALUE
+                for (k in vi + 1 until valid.size) {
+                    val c = clusterByLine[valid[k].first]
+                    if (c != null) { nCl = c; nDist = abs(valid[k].second.first - span.first); break }
+                }
+                when {
+                    pCl >= 0 && pCl == nCl -> pCl
+                    pCl >= 0 && nCl >= 0 -> if (pDist <= nDist) pCl else nCl
+                    pCl >= 0 -> pCl
+                    nCl >= 0 -> nCl
+                    else -> leftCluster
+                }
+            }
             if (cl != leftCluster) rightSet.add(lineIdx)
         }
         return rightSet

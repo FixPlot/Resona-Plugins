@@ -118,12 +118,7 @@ object NeuralLyricsEngine {
                     else -> min(trackDurMs, baseEnd + 240L)
                 }
                 val safeHardMax = max(baseStart + 220L, hardMax)
-                val tailMax = if (!nextIsInterlude && nextCap > baseStart + 200L && (rawEnd <= baseStart + 250L || nextCap - rawEnd < 350L)) {
-                    val next2Start = if (rPos + 2 < realIndices.size) rawLines[realIndices[rPos + 2]].optLong("s", -1L) else -1L
-                    val nextLineSpan = if (next2Start > nextCap + 250L) (next2Start - nextCap) else 2400L
-                    val allowedOverlap = (nextLineSpan * 36L / 100L).coerceIn(220L, 560L)
-                    min(trackDurMs, max(safeHardMax, nextCap + allowedOverlap))
-                } else safeHardMax
+                val tailMax = safeHardMax
                 bounds[pos] = Triple(baseStart, baseEnd, safeHardMax)
                 tailMaxMap[pos] = tailMax
                 rawIntervals.add(max(0L, baseStart - 320L) to min(audioDurMs, tailMax + 260L))
@@ -151,6 +146,7 @@ object NeuralLyricsEngine {
             val params = AlignParams(freeTextPrefix = false, band = 256)
             var prevLineStartMs = -1L
             var prevLineEndMs = 0L
+            var rawMidRetries = 0
             for (pos in rawLines.indices) {
                 val lo = rawLines[pos]
                 val b = bounds[pos]
@@ -180,20 +176,21 @@ object NeuralLyricsEngine {
                     } else emptyList()
                 } else emptyList()
 
-                if (rawMid != null && winEndSec > winStartSec + 0.15) {
+                if (rawMid != null && rawMidRetries < 8 && winEndSec > winStartSec + 0.15) {
                     val expChunks = alignText.split(Regex("\\s+")).filter { it.isNotEmpty() }
                         .sumOf { wordChunkRx.findAll(it).count().coerceAtLeast(1) }
                     val goodMid = words.count { it.measured && it.endSec > it.startSec + 0.02 }
                     val dspStartRef = dspGuide?.firstOrNull()?.optLong("s", baseStart) ?: baseStart
                     val firstM = words.firstOrNull { it.measured && it.endSec > it.startSec + 0.02 }
-                    val leadStereoDelayed = alignText.startsWith("(") &&
+                    val leadStereoDelayed = dspGuide == null && alignText.startsWith("(") &&
                         (firstM == null || (firstM.startSec * 1000.0).roundToLong() > dspStartRef + 180L)
-                    if ((expChunks >= 2 && goodMid.toFloat() / expChunks < 0.50f) || leadStereoDelayed) {
+                    if ((expChunks >= 2 && goodMid.toFloat() / expChunks < 0.45f) || leadStereoDelayed) {
                         val rsSec = max(0.0, winStartSec - 0.25)
                         val reSec = min(audioDurMs / 1000.0, winEndSec + 0.25)
                         val rsSamp = (rsSec * AudioDecoder.TARGET_SR).toInt().coerceIn(0, rawMid.size)
                         val reSamp = (reSec * AudioDecoder.TARGET_SR).toInt().coerceIn(rsSamp, rawMid.size)
                         if (reSamp - rsSamp >= 1600) {
+                            rawMidRetries++
                             val rawEm = cava.logProbs(rawMid.copyOfRange(rsSamp, reSamp))
                             val realStartSec = rsSamp.toDouble() / AudioDecoder.TARGET_SR
                             val rsF = ((winStartSec - realStartSec) * FPS).toInt().coerceIn(0, rawEm.frames)
@@ -608,14 +605,14 @@ object NeuralLyricsEngine {
             if (allowEnergyFallback && dspGuide != null) {
                 val goodCnt = rawRanges.count { it != null }
                 val lineSpan = (fallbackEndMs - fallbackStartMs).coerceAtLeast(1L)
-                val lowCov = (displayWords.size >= 3 && goodCnt.toFloat() / displayWords.size < 0.55f) ||
+                val lowCov = (displayWords.size >= 3 && goodCnt.toFloat() / displayWords.size < 0.42f) ||
                     (displayWords.size == 2 && goodCnt == 0)
                 val crampedTail = displayWords.size >= 4 && lineSpan >= 1200L &&
                     (filled.last().second - filled[displayWords.size - 2].first) < 130L &&
                     (filled[0].second - filled[0].first) > lineSpan * 0.45
-                val frozenLead = displayWords.size >= 3 && lineSpan >= 1400L &&
+                val frozenLead = displayWords.size >= 3 && lineSpan >= 1200L &&
                     displayWords[0].length <= 4 &&
-                    (filled[0].second - filled[0].first) > lineSpan * 0.55
+                    (filled[0].second - filled[0].first) > lineSpan * 0.48
                 val repeatCollapsed = hasCollapsedRepeat(displayWords, filled)
                 if (lowCov || crampedTail || frozenLead || repeatCollapsed) {
                     return finalizeDspGuide(dspGuide, displayWords, hardMinMs, hardMaxMs, tailMaxMs, audio)
@@ -803,7 +800,7 @@ object NeuralLyricsEngine {
                     if (d < minD) minD = d
                     if (d > maxD) maxD = d
                 }
-                if (minD < 110L && maxD > minD * 2.6) return true
+                if ((minD < 160L && maxD > minD * 2.4) || (maxD > 1100L && maxD > minD * 3.2)) return true
             }
             i = j
         }
@@ -827,7 +824,7 @@ object NeuralLyricsEngine {
             val isLeadParen = i == 0 && words[0].startsWith("(") && cs > ds + 180L
             val isUnmeasured = rawRanges[i] == null
             val isGlitchStretch = i < words.lastIndex && words[i].length <= 5 &&
-                (ce - cs) > 650L && (ce - cs) > (de - ds) * 2.2
+                (ce - cs) > 500L && (ce - cs) > (de - ds) * 1.9
             if (isUnmeasured || isLeadParen || isGlitchStretch) {
                 val ns = ds.clamp(prevEnd, max(prevEnd, nextStart - 40L))
                 val ne = de.clamp(min(hardMaxMs, ns + 35L), min(hardMaxMs, max(ns + 40L, nextStart)))
