@@ -146,8 +146,8 @@ class CavaAligner(
             return AlignResult(emptyList(), 0.0, t, 0, 0, j, 0, emptyList())
         }
         val (lo, hi, width) = bandLimits(t)
-        val bpIn = ByteArray(t * width) { 255.toByte() }
-        val bpBd = ByteArray(t * width) { 255.toByte() }
+        val bpIn = ByteArray(t * width).apply { fill(255.toByte()) }
+        val bpBd = ByteArray(t * width).apply { fill(255.toByte()) }
         val (sIn, sBd) = forward(em, lo, hi, width, bpIn, bpBd)
         val bucket = if (sIn > sBd) 1 else 0
         val score = max(sIn, sBd).toDouble()

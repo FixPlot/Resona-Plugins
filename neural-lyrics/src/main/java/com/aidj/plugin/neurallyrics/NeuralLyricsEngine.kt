@@ -166,9 +166,16 @@ object NeuralLyricsEngine {
             onProgress(0.68f)
             val lineTokens = realIndices.map { rawLines[it].optString("t").trim().split(Regex("\\s+")).filter { w -> w.isNotEmpty() } }
             val fullText = lineTokens.joinToString(" ") { it.joinToString(" ") }
-            val allWords = CavaAligner.fromText(fullText, params = AlignParams(freeTextPrefix = false, band = 1024))
+            val allWords = CavaAligner.fromText(fullText, params = AlignParams(freeTextPrefix = false, band = (fullText.length / 2).coerceIn(220, 480)))
                 .align(fullEm, offsetSec = 0.0).words
-            var cursor = 0
+            val subCounts = lineTokens.map { dw -> dw.sumOf { wordChunkRx.findAll(it).count().coerceAtLeast(1) } }
+            val lineSlices = ArrayList<List<MeasuredWordTiming>>(subCounts.size)
+            var curIdx = 0
+            for (cnt in subCounts) {
+                val sl = if (curIdx < allWords.size) allWords.subList(curIdx, min(allWords.size, curIdx + cnt)) else emptyList()
+                lineSlices.add(sl)
+                curIdx = min(allWords.size, curIdx + cnt)
+            }
             val realSet = realIndices.toHashSet()
             var rIdx = 0
             var prevEnd = 0L
@@ -176,13 +183,15 @@ object NeuralLyricsEngine {
                 val lo = rawLines[pos]
                 if (pos !in realSet) { outLines.add(JSONObject(lo.toString())); continue }
                 val lineText = lo.optString("t").trim()
-                val dispWords = lineTokens[rIdx++]
-                val subCount = dispWords.sumOf { wordChunkRx.findAll(it).count().coerceAtLeast(1) }
-                val slice = if (cursor < allWords.size) allWords.subList(cursor, min(allWords.size, cursor + subCount)) else emptyList()
-                cursor = min(allWords.size, cursor + subCount)
+                val slice = lineSlices[rIdx]
+                val nextHintMs = if (rIdx + 1 < lineSlices.size) {
+                    lineSlices[rIdx + 1].firstOrNull { it.measured && it.endSec > it.startSec + 0.02 }
+                        ?.let { (it.startSec * 1000.0).roundToLong() } ?: -1L
+                } else -1L
+                rIdx++
                 val fallbackS = max(prevEnd, ((rIdx - 1).toDouble() / max(1, realIndices.size) * trackDurMs).toLong())
                 val fallbackE = min(trackDurMs, fallbackS + 3000L)
-                val syls = buildLineSyllables(lineText, slice, fallbackS, fallbackE, prevEnd, trackDurMs)
+                val syls = buildLineSyllables(lineText, slice, fallbackS, fallbackE, prevEnd, trackDurMs, nextHintMs)
                 val sMs = syls.firstOrNull()?.optLong("s", fallbackS) ?: fallbackS
                 val eMs = max(sMs + 200L, syls.lastOrNull()?.optLong("e", fallbackE) ?: fallbackE)
                 prevEnd = eMs
@@ -205,6 +214,25 @@ object NeuralLyricsEngine {
             }
         }
 
+        val finalLines = if (!hasLineTimings && outLines.none { it.optBoolean("il", false) }) {
+            val withIl = ArrayList<JSONObject>(outLines.size + 8)
+            var lastEnd = 0L
+            for (lo in outLines) {
+                val sMs = lo.optLong("s", -1L)
+                val eMs = lo.optLong("e", -1L)
+                if (sMs >= 0L && lo.optString("t").isNotBlank()) {
+                    if (lastEnd == 0L && sMs >= 6000L) {
+                        withIl.add(JSONObject().put("s", 0L).put("e", sMs - 150L).put("t", "").put("il", true))
+                    } else if (lastEnd > 0L && sMs - lastEnd >= 5800L) {
+                        withIl.add(JSONObject().put("s", lastEnd + 250L).put("e", sMs - 150L).put("t", "").put("il", true))
+                    }
+                    if (eMs > lastEnd) lastEnd = eMs
+                }
+                withIl.add(lo)
+            }
+            withIl
+        } else outLines
+
         onProgress(0.98f)
         val baseSrc = root.optString("src", "").replace(Regex("\\s*·\\s*Neural.*$"), "").trim()
         val tag = if (duetApplied) "Neural CTC + Duet" else "Neural CTC"
@@ -212,7 +240,7 @@ object NeuralLyricsEngine {
             put("sync", "SYLLABLE")
             put("src", if (baseSrc.isBlank()) tag else "$baseSrc · $tag")
             put("cred", root.optString("cred", ""))
-            put("lines", JSONArray().apply { outLines.forEach { put(it) } })
+            put("lines", JSONArray().apply { finalLines.forEach { put(it) } })
         }.toString()
     }
 
@@ -238,7 +266,8 @@ object NeuralLyricsEngine {
         fallbackStartMs: Long,
         fallbackEndMs: Long,
         hardMinMs: Long,
-        hardMaxMs: Long
+        hardMaxMs: Long,
+        nextHintMs: Long = -1L
     ): List<JSONObject> {
         val displayWords = lineText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (displayWords.isEmpty()) return emptyList()
@@ -255,8 +284,8 @@ object NeuralLyricsEngine {
                 if (mi < measured.size) {
                     val m = measured[mi++]
                     if (m.measured && m.endSec > m.startSec + 0.02) {
-                        val st = ((m.startSec * 1000.0).roundToLong() - 65L).coerceAtLeast(0L)
-                        val et = ((m.endSec * 1000.0).roundToLong() - 35L).coerceAtLeast(st + 25L)
+                        val st = ((m.startSec * 1000.0).roundToLong() - 35L).coerceAtLeast(0L)
+                        val et = ((m.endSec * 1000.0).roundToLong() - 15L).coerceAtLeast(st + 25L)
                         sMs = min(sMs, st)
                         eMs = max(eMs, et)
                         goodCount++
@@ -277,6 +306,23 @@ object NeuralLyricsEngine {
             }
         }
 
+        // Drop isolated leading/trailing vocal-chop outliers separated by >4.2s inside one line
+        val anchors = rawRanges.indices.filter { rawRanges[it] != null }
+        if (anchors.size >= 2) {
+            val a0 = anchors[0]; val a1 = anchors[1]
+            if (rawRanges[a1]!!.first - rawRanges[a0]!!.second > 4200L) {
+                val tailCompact = (anchors.size >= 3 && rawRanges[anchors[2]]!!.first - rawRanges[a1]!!.second < 2500L) ||
+                    (anchors.size == 2 && nextHintMs > 0L && nextHintMs - rawRanges[a1]!!.second < 6000L)
+                if (tailCompact) rawRanges[a0] = null
+            }
+            val al = anchors.last(); val ap = anchors[anchors.lastIndex - 1]
+            if (rawRanges[al] != null && rawRanges[ap] != null && rawRanges[al]!!.first - rawRanges[ap]!!.second > 4200L) {
+                if (anchors.size >= 3 && rawRanges[ap]!!.first - rawRanges[anchors[anchors.lastIndex - 2]]!!.second < 2500L) {
+                    rawRanges[al] = null
+                }
+            }
+        }
+
         val filled = Array(displayWords.size) { 0L to 0L }
         var i = 0
         while (i < displayWords.size) {
@@ -284,9 +330,25 @@ object NeuralLyricsEngine {
             if (r != null) { filled[i] = r; i++; continue }
             var j = i
             while (j < displayWords.size && rawRanges[j] == null) j++
-            val gapStart = (if (i > 0) filled[i - 1].second else fallbackStartMs).clamp(hardMinMs, hardMaxMs)
-            val targetEnd = if (j < displayWords.size) rawRanges[j]!!.first else fallbackEndMs.clamp(min(hardMaxMs, gapStart + 40L), hardMaxMs)
-            val gapEnd = max(gapStart + 45L * (j - i), targetEnd).coerceAtMost(hardMaxMs)
+            val gapStart: Long
+            val gapEnd: Long
+            if (i == 0 && j < displayWords.size) {
+                val anchorS = rawRanges[j]!!.first.clamp(hardMinMs, hardMaxMs)
+                val estLead = (i until j).sumOf { (displayWords[it].length * 85L + 115L).coerceIn(160L, 900L) }
+                val rawS = fallbackStartMs.clamp(hardMinMs, anchorS)
+                gapStart = if (anchorS - rawS > estLead + 350L) max(hardMinMs, anchorS - estLead).coerceAtMost(anchorS) else rawS
+                gapEnd = anchorS
+            } else if (i > 0 && j == displayWords.size) {
+                gapStart = filled[i - 1].second.clamp(hardMinMs, hardMaxMs)
+                val estTail = (i until j).sumOf { (displayWords[it].length * 90L + 120L).coerceIn(170L, 1000L) }
+                val rawE = fallbackEndMs.clamp(min(hardMaxMs, gapStart + 40L), hardMaxMs)
+                val minSpan = min(hardMaxMs, gapStart + 45L * (j - i))
+                gapEnd = if (rawE - gapStart > estTail + 550L || rawE <= minSpan) (gapStart + estTail).clamp(minSpan, hardMaxMs) else rawE
+            } else {
+                gapStart = (if (i > 0) filled[i - 1].second else fallbackStartMs).clamp(hardMinMs, hardMaxMs)
+                val targetEnd = if (j < displayWords.size) rawRanges[j]!!.first else fallbackEndMs.clamp(min(hardMaxMs, gapStart + 40L), hardMaxMs)
+                gapEnd = max(gapStart + 45L * (j - i), targetEnd).coerceAtMost(hardMaxMs)
+            }
             val weights = (i until j).map { displayWords[it].length.coerceAtLeast(1) }
             val totalW = weights.sum().coerceAtLeast(1)
             var cur = gapStart
