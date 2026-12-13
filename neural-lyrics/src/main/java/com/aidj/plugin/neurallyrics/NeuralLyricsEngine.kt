@@ -121,7 +121,7 @@ object NeuralLyricsEngine {
                 val tailMax = if (!nextIsInterlude && nextCap > baseStart + 200L && (rawEnd <= baseStart + 250L || nextCap - rawEnd < 350L)) {
                     val next2Start = if (rPos + 2 < realIndices.size) rawLines[realIndices[rPos + 2]].optLong("s", -1L) else -1L
                     val nextLineSpan = if (next2Start > nextCap + 250L) (next2Start - nextCap) else 2400L
-                    val allowedOverlap = (nextLineSpan * 30L / 100L).coerceIn(180L, 420L)
+                    val allowedOverlap = (nextLineSpan * 36L / 100L).coerceIn(220L, 560L)
                     min(trackDurMs, max(safeHardMax, nextCap + allowedOverlap))
                 } else safeHardMax
                 bounds[pos] = Triple(baseStart, baseEnd, safeHardMax)
@@ -158,9 +158,10 @@ object NeuralLyricsEngine {
                 val (baseStart, baseEnd, hardMax) = b
                 val tailMax = tailMaxMap[pos] ?: hardMax
                 val lineText = lo.optString("t").trim()
+                val dspGuide = extractJsonSylList(lo.optJSONArray("sy"))
                 val hasBg = (lo.optJSONArray("bg")?.length() ?: 0) > 0
-                val standaloneBg = if (!hasBg) extractStandaloneBg(lineText) else null
-                val (leadTxt, trailBg) = if (!hasBg && standaloneBg == null) splitTrailingBg(lineText) else ((standaloneBg ?: lineText) to null)
+                val standaloneBg = if (!hasBg && dspGuide == null) extractStandaloneBg(lineText) else null
+                val (leadTxt, trailBg) = if (!hasBg && dspGuide == null && standaloneBg == null) splitTrailingBg(lineText) else ((standaloneBg ?: lineText) to null)
                 val alignText = if (trailBg != null) "$leadTxt $trailBg" else (standaloneBg ?: lineText)
 
                 val prevFloor = if (prevLineStartMs >= 0L) min(prevLineEndMs, max(prevLineStartMs + 120L, baseStart - 30L)) else 0L
@@ -183,7 +184,11 @@ object NeuralLyricsEngine {
                     val expChunks = alignText.split(Regex("\\s+")).filter { it.isNotEmpty() }
                         .sumOf { wordChunkRx.findAll(it).count().coerceAtLeast(1) }
                     val goodMid = words.count { it.measured && it.endSec > it.startSec + 0.02 }
-                    if (expChunks >= 2 && goodMid.toFloat() / expChunks < 0.50f) {
+                    val dspStartRef = dspGuide?.firstOrNull()?.optLong("s", baseStart) ?: baseStart
+                    val firstM = words.firstOrNull { it.measured && it.endSec > it.startSec + 0.02 }
+                    val leadStereoDelayed = alignText.startsWith("(") &&
+                        (firstM == null || (firstM.startSec * 1000.0).roundToLong() > dspStartRef + 180L)
+                    if ((expChunks >= 2 && goodMid.toFloat() / expChunks < 0.50f) || leadStereoDelayed) {
                         val rsSec = max(0.0, winStartSec - 0.25)
                         val reSec = min(audioDurMs / 1000.0, winEndSec + 0.25)
                         val rsSamp = (rsSec * AudioDecoder.TARGET_SR).toInt().coerceIn(0, rawMid.size)
@@ -197,7 +202,10 @@ object NeuralLyricsEngine {
                                 val rawWords = CavaAligner.fromText(alignText, params = params)
                                     .align(sliceEmissions(rawEm, rsF, reF), offsetSec = realStartSec + rsF / FPS).words
                                 val goodRaw = rawWords.count { it.measured && it.endSec > it.startSec + 0.02 }
-                                if (goodRaw > goodMid) {
+                                val rawFirstM = rawWords.firstOrNull { it.measured && it.endSec > it.startSec + 0.02 }
+                                val betterLead = leadStereoDelayed && rawFirstM != null && goodRaw >= goodMid &&
+                                    (firstM == null || rawFirstM.startSec < firstM.startSec - 0.12)
+                                if (goodRaw > goodMid || betterLead) {
                                     words = rawWords
                                     lineAudio = rawMid
                                 }
@@ -206,8 +214,8 @@ object NeuralLyricsEngine {
                     }
                 }
 
-                val effTailCap = if (standaloneBg != null || trailBg != null) hardMax else tailMax
-                val syls = buildLineSyllables(alignText, words, baseStart, min(baseEnd, hardMax), hardMin, hardMax, audio = lineAudio, allowEnergyFallback = true, tailMaxMs = effTailCap)
+                val effTailCap = if (standaloneBg != null || trailBg != null || hasBg) hardMax else tailMax
+                val syls = buildLineSyllables(alignText, words, baseStart, min(baseEnd, hardMax), hardMin, hardMax, audio = lineAudio, allowEnergyFallback = true, tailMaxMs = effTailCap, dspGuide = dspGuide)
                 val rawFirst = syls.firstOrNull()?.optLong("s", baseStart) ?: baseStart
                 val refinedS = rawFirst.clamp(hardMin, min(max(hardMin, hardMax - 80L), baseStart + 240L))
                 val rawLast = syls.lastOrNull()?.optLong("e", baseEnd) ?: baseEnd
@@ -251,7 +259,7 @@ object NeuralLyricsEngine {
                         put("s", refinedS); put("e", refinedE)
                         put("sy", JSONArray().apply { syls.forEach { put(it) } })
                     })
-                    alignedSpans.add(outLines.lastIndex to (refinedS to refinedE))
+                    alignedSpans.add(outLines.lastIndex to computeCamSpan(lineText, syls, refinedS, refinedE))
                 }
                 if (pos % 5 == 0) onProgress(0.70f + 0.14f * (pos.toFloat() / rawLines.size))
             }
@@ -338,10 +346,13 @@ object NeuralLyricsEngine {
         }
 
         onProgress(0.85f)
-        val alreadyHasDuet = outLines.any { it.optString("al") == "R" }
+        val alreadyHasDuet = outLines.indices.count { i ->
+            outLines[i].optString("al") == "R" && i >= 2 && i < outLines.size - 2
+        } >= 2
         var duetApplied = false
         if (!alreadyHasDuet && alignedSpans.size >= 6 && (artistTag.isBlank() || collabRx.containsMatchIn(artistTag))) {
-            val rightLines = getCamModel(ctx)?.detectDuetRightLines(audio, alignedSpans, artistTag).orEmpty()
+            val camAudio = rawMid ?: audio
+            val rightLines = getCamModel(ctx)?.detectDuetRightLines(camAudio, alignedSpans, artistTag).orEmpty()
             if (rightLines.isNotEmpty()) {
                 duetApplied = true
                 for (idx in rightLines) {
@@ -371,8 +382,14 @@ object NeuralLyricsEngine {
         } else outLines
 
         onProgress(0.98f)
-        val baseSrc = root.optString("src", "").replace(Regex("\\s*·\\s*Neural.*$"), "").trim()
-        val tag = if (duetApplied) "Neural CTC + Duet" else "Neural CTC"
+        val usedDspGuide = hasLineTimings && rawLines.any { (it.optJSONArray("sy")?.length() ?: 0) > 0 }
+        val baseSrc = root.optString("src", "").replace(Regex("\\s*·\\s*(Neural|Forced Align).*$"), "").trim()
+        val tag = when {
+            usedDspGuide && duetApplied -> "Neural Hybrid + Duet"
+            usedDspGuide -> "Neural Hybrid"
+            duetApplied -> "Neural CTC + Duet"
+            else -> "Neural CTC"
+        }
         return JSONObject().apply {
             put("sync", "SYLLABLE")
             put("src", if (baseSrc.isBlank()) tag else "$baseSrc · $tag")
@@ -484,7 +501,8 @@ object NeuralLyricsEngine {
         nextHintMs: Long = -1L,
         audio: FloatArray? = null,
         allowEnergyFallback: Boolean = false,
-        tailMaxMs: Long = hardMaxMs
+        tailMaxMs: Long = hardMaxMs,
+        dspGuide: List<JSONObject>? = null
     ): List<JSONObject> {
         val displayWords = lineText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (displayWords.isEmpty()) return emptyList()
@@ -584,12 +602,13 @@ object NeuralLyricsEngine {
             i = j
         }
 
+        val dspWords = if (dspGuide != null) extractDspWordSpans(displayWords, dspGuide) else null
         if (audio != null && displayWords.size >= 2) {
             refineRepeatedWords(displayWords, filled, hardMaxMs, audio)
-            if (allowEnergyFallback) {
+            if (allowEnergyFallback && dspGuide != null) {
                 val goodCnt = rawRanges.count { it != null }
                 val lineSpan = (fallbackEndMs - fallbackStartMs).coerceAtLeast(1L)
-                val lowCov = (displayWords.size >= 3 && goodCnt.toFloat() / displayWords.size < 0.45f) ||
+                val lowCov = (displayWords.size >= 3 && goodCnt.toFloat() / displayWords.size < 0.55f) ||
                     (displayWords.size == 2 && goodCnt == 0)
                 val crampedTail = displayWords.size >= 4 && lineSpan >= 1200L &&
                     (filled.last().second - filled[displayWords.size - 2].first) < 130L &&
@@ -597,8 +616,12 @@ object NeuralLyricsEngine {
                 val frozenLead = displayWords.size >= 3 && lineSpan >= 1400L &&
                     displayWords[0].length <= 4 &&
                     (filled[0].second - filled[0].first) > lineSpan * 0.55
-                if (lowCov || crampedTail || frozenLead) {
-                    alignLineByVocalEnergy(displayWords, fallbackStartMs, fallbackEndMs, hardMinMs, hardMaxMs, audio, filled)
+                val repeatCollapsed = hasCollapsedRepeat(displayWords, filled)
+                if (lowCov || crampedTail || frozenLead || repeatCollapsed) {
+                    return finalizeDspGuide(dspGuide, displayWords, hardMinMs, hardMaxMs, tailMaxMs, audio)
+                }
+                if (dspWords != null) {
+                    fuseWordsWithDsp(displayWords, rawRanges, filled, dspWords, hardMinMs, hardMaxMs)
                 }
             }
         }
@@ -653,9 +676,9 @@ object NeuralLyricsEngine {
         if (lastWord.none { it.lowercaseChar() in VOWELS }) return
         val (wS, wE) = filled[lastIdx]
         // Only extend genuinely held final words that push right against the line boundary
-        if (wE - wS < 460L || hardMaxMs - wE > 70L) return
+        if (wE - wS < 360L || hardMaxMs - wE > 110L) return
 
-        val capEnd = min(tailMaxMs, hardMaxMs + 420L)
+        val capEnd = min(tailMaxMs, hardMaxMs + 560L)
         if (capEnd <= wE + 60L) return
 
         val sr = AudioDecoder.TARGET_SR
@@ -680,7 +703,7 @@ object NeuralLyricsEngine {
         if (bndRef < 1e-4f) return
 
         // Require continuous strong vocal energy (>=52% of boundary level) without any breath dip
-        val holdThr = bndRef * 0.52f
+        val holdThr = bndRef * 0.44f
         var lastHold = bndF - 1
         var dipRun = 0
         for (f in bndF until nF) {
@@ -696,98 +719,151 @@ object NeuralLyricsEngine {
         if (newEnd > wE + 60L) filled[lastIdx] = wS to newEnd
     }
 
-    private fun alignLineByVocalEnergy(
+    private fun extractJsonSylList(arr: JSONArray?): List<JSONObject>? {
+        if (arr == null || arr.length() == 0) return null
+        val out = ArrayList<JSONObject>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: return null
+            if (o.optLong("s", -1L) < 0L) return null
+            out.add(JSONObject(o.toString()))
+        }
+        return out
+    }
+
+    private fun computeCamSpan(lineText: String, syls: List<JSONObject>, fallbackS: Long, fallbackE: Long): Pair<Long, Long> {
+        val t = lineText.trim()
+        if (t.startsWith('(') && syls.size >= 3) {
+            val closeIdx = t.indexOf(')')
+            if (closeIdx in 1 until t.length - 3) {
+                val prefixLen = t.substring(0, closeIdx + 1).count { !it.isWhitespace() }
+                var acc = 0
+                for (i in syls.indices) {
+                    acc += syls[i].optString("t").count { !it.isWhitespace() }
+                    if (acc >= prefixLen && i + 1 < syls.size) {
+                        val afterS = syls[i + 1].optLong("s", fallbackS)
+                        if (fallbackE - afterS >= 650L) return afterS to fallbackE
+                        break
+                    }
+                }
+            }
+        }
+        return fallbackS to fallbackE
+    }
+
+    private fun extractDspWordSpans(words: List<String>, dspGuide: List<JSONObject>): Array<Pair<Long, Long>?>? {
+        if (words.isEmpty() || dspGuide.isEmpty()) return null
+        val groups = ArrayList<Pair<Long, Long>>()
+        var gs = dspGuide[0].optLong("s", 0L)
+        var ge = dspGuide[0].optLong("e", gs + 40L)
+        for (i in dspGuide.indices) {
+            val o = dspGuide[i]
+            if (i > 0 && dspGuide[i - 1].optBoolean("sp", true)) {
+                groups.add(gs to max(gs + 30L, ge))
+                gs = o.optLong("s", ge)
+                ge = o.optLong("e", gs + 40L)
+            } else {
+                ge = max(ge, o.optLong("e", gs + 40L))
+            }
+        }
+        groups.add(gs to max(gs + 30L, ge))
+        if (groups.size == words.size) {
+            return Array(words.size) { groups[it] }
+        }
+        val out = arrayOfNulls<Pair<Long, Long>>(words.size)
+        var si = 0
+        for (wi in words.indices) {
+            val need = words[wi].count { !it.isWhitespace() }
+            if (need <= 0 || si >= dspGuide.size) return null
+            var acc = 0
+            val ws = dspGuide[si].optLong("s", 0L)
+            var we = ws + 30L
+            while (si < dspGuide.size && acc < need) {
+                acc += dspGuide[si].optString("t").count { !it.isWhitespace() }
+                we = max(we, dspGuide[si].optLong("e", ws + 30L))
+                si++
+            }
+            if (acc != need) return null
+            out[wi] = ws to we
+        }
+        return out
+    }
+
+    private fun hasCollapsedRepeat(words: List<String>, filled: Array<Pair<Long, Long>>): Boolean {
+        if (words.size < 3) return false
+        var i = 0
+        while (i < words.size) {
+            val k = normRepeatKey(words[i])
+            if (k.length < 2) { i++; continue }
+            var j = i + 1
+            while (j < words.size && normRepeatKey(words[j]) == k) j++
+            if (j - i >= 2) {
+                var minD = Long.MAX_VALUE; var maxD = 0L
+                for (r in i until j) {
+                    val d = filled[r].second - filled[r].first
+                    if (d < minD) minD = d
+                    if (d > maxD) maxD = d
+                }
+                if (minD < 110L && maxD > minD * 2.6) return true
+            }
+            i = j
+        }
+        return false
+    }
+
+    private fun fuseWordsWithDsp(
         words: List<String>,
-        fallbackStartMs: Long,
-        fallbackEndMs: Long,
+        rawRanges: Array<Pair<Long, Long>?>,
+        filled: Array<Pair<Long, Long>>,
+        dspWords: Array<Pair<Long, Long>?>,
+        hardMinMs: Long,
+        hardMaxMs: Long
+    ) {
+        for (i in words.indices) {
+            val dw = dspWords[i] ?: continue
+            val (ds, de) = dw
+            val (cs, ce) = filled[i]
+            val prevEnd = if (i > 0) filled[i - 1].second else hardMinMs
+            val nextStart = if (i + 1 < words.size) filled[i + 1].first else hardMaxMs
+            val isLeadParen = i == 0 && words[0].startsWith("(") && cs > ds + 180L
+            val isUnmeasured = rawRanges[i] == null
+            val isGlitchStretch = i < words.lastIndex && words[i].length <= 5 &&
+                (ce - cs) > 650L && (ce - cs) > (de - ds) * 2.2
+            if (isUnmeasured || isLeadParen || isGlitchStretch) {
+                val ns = ds.clamp(prevEnd, max(prevEnd, nextStart - 40L))
+                val ne = de.clamp(min(hardMaxMs, ns + 35L), min(hardMaxMs, max(ns + 40L, nextStart)))
+                if (ne > ns + 25L) filled[i] = ns to ne
+            }
+        }
+    }
+
+    private fun finalizeDspGuide(
+        dspGuide: List<JSONObject>,
+        displayWords: List<String>,
         hardMinMs: Long,
         hardMaxMs: Long,
-        audio: FloatArray,
-        outFilled: Array<Pair<Long, Long>>
-    ) {
-        val winS = max(hardMinMs, fallbackStartMs - 60L).clamp(hardMinMs, hardMaxMs)
-        val winE = fallbackEndMs.clamp(min(hardMaxMs, winS + 160L), hardMaxMs)
-        val sr = AudioDecoder.TARGET_SR
-        val hop = 320
-        val sIdx = ((winS * sr) / 1000L).toInt().coerceIn(0, audio.size)
-        val eIdx = ((winE * sr) / 1000L).toInt().coerceIn(sIdx, audio.size)
-        val nF = (eIdx - sIdx) / hop
-        if (nF < 6) return
-
-        val raw = FloatArray(nF)
-        for (f in 0 until nF) {
-            var sum = 0.0
-            val base = sIdx + f * hop
-            for (k in 0 until hop) { val v = audio[base + k]; sum += v * v }
-            raw[f] = kotlin.math.sqrt(sum / hop).toFloat()
+        tailMaxMs: Long,
+        audio: FloatArray
+    ): List<JSONObject> {
+        val out = ArrayList<JSONObject>(dspGuide.size)
+        var prevEnd = hardMinMs
+        for (i in dspGuide.indices) {
+            val o = JSONObject(dspGuide[i].toString())
+            val rawS = o.optLong("s", prevEnd)
+            val rawE = o.optLong("e", rawS + 60L)
+            val ns = max(prevEnd, rawS.clamp(hardMinMs, max(hardMinMs, hardMaxMs - 30L)))
+            val ne = max(ns + 30L, rawE).coerceAtMost(hardMaxMs)
+            o.put("s", ns); o.put("e", ne)
+            out.add(o)
+            prevEnd = ne
         }
-        val rms = FloatArray(nF) { f ->
-            0.25f * raw[max(0, f - 1)] + 0.5f * raw[f] + 0.25f * raw[min(nF - 1, f + 1)]
+        if (out.isNotEmpty() && tailMaxMs > hardMaxMs + 100L) {
+            val lastWord = displayWords.lastOrNull().orEmpty()
+            val lastO = out.last()
+            val fakeFilled = arrayOf(lastO.optLong("s") to lastO.optLong("e"))
+            extendSustainedTail(listOf(lastWord), fakeFilled, hardMaxMs, tailMaxMs, audio)
+            lastO.put("e", fakeFilled[0].second)
         }
-        var peak = 0f
-        for (v in rms) if (v > peak) peak = v
-        if (peak < 1e-4f) return
-
-        val thr = peak * 0.18f
-        var fStart = 0
-        while (fStart < nF - 4 && rms[fStart] < thr && fStart * 20L < 480L) fStart++
-        var fEnd = nF - 1
-        while (fEnd > fStart + 4 && rms[fEnd] < thr) fEnd--
-        if ((fEnd - fStart + 1) * 20L < min(winE - winS, words.size * 110L)) {
-            fStart = 0; fEnd = nF - 1
-        }
-
-        val actLen = fEnd - fStart + 1
-        val flux = FloatArray(actLen)
-        var maxFlux = 1e-5f
-        for (i in 1 until actLen) {
-            val d = (rms[fStart + i] - rms[fStart + i - 1]).coerceAtLeast(0f)
-            flux[i] = d
-            if (d > maxFlux) maxFlux = d
-        }
-        val cdf = DoubleArray(actLen + 1)
-        for (i in 0 until actLen) {
-            cdf[i + 1] = cdf[i] + (0.38 + 0.48 * (rms[fStart + i] / peak) + 0.14 * (flux[i] / maxFlux))
-        }
-        val totalCdf = cdf[actLen].coerceAtLeast(1e-6)
-
-        val wWeights = DoubleArray(words.size) { wi ->
-            val w = words[wi]
-            val vCnt = w.count { it.lowercaseChar() in VOWELS }.coerceAtLeast(1)
-            val base = vCnt * 1.15 + w.length * 0.28 + 0.45
-            if (wi == words.lastIndex) base * 1.15 else base
-        }
-        val sumW = wWeights.sum().coerceAtLeast(1.0)
-
-        val activeStartMs = (winS + fStart * 20L).clamp(hardMinMs, hardMaxMs)
-        val activeEndMs = (winS + (fEnd + 1) * 20L).clamp(min(hardMaxMs, activeStartMs + 60L), hardMaxMs)
-        var accW = 0.0
-        var curMs = activeStartMs
-        for (wi in words.indices) {
-            accW += wWeights[wi]
-            val isLast = wi == words.lastIndex
-            val endMs = if (isLast) activeEndMs else {
-                val target = (accW / sumW) * totalCdf
-                var lo = 0; var hi = actLen
-                while (lo < hi) {
-                    val m = (lo + hi) ushr 1
-                    if (cdf[m] < target) lo = m + 1 else hi = m
-                }
-                val idx = lo.coerceIn(1, actLen - 1)
-                var bestF = idx
-                var bestVal = rms[fStart + idx]
-                for (df in -2..2) {
-                    val cand = (idx + df).coerceIn(1, actLen - 1)
-                    val v = rms[fStart + cand]
-                    if (v < bestVal * 0.88f) { bestVal = v; bestF = cand }
-                }
-                val rawMs = winS + (fStart + bestF) * 20L
-                val maxAllowed = max(curMs + 45L, activeEndMs - 40L * (words.lastIndex - wi))
-                rawMs.clamp(min(activeEndMs, curMs + 45L), maxAllowed)
-            }
-            outFilled[wi] = curMs to max(curMs + 35L, endMs).coerceAtMost(hardMaxMs)
-            curMs = outFilled[wi].second
-        }
+        return out
     }
 
     private fun normRepeatKey(w: String): String =

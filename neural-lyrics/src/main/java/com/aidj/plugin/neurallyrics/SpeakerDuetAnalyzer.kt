@@ -184,9 +184,13 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
             return FloatArray(v.size) { v[it] * inv }
         }
 
-        // Fast 6-line probe: exits in ~2s on solo tracks without running CAM++ on every line
+        // Fast probe: exits quickly on solo tracks; denser probe on tagged collabs
+        val probeCount = min(valid.size, if (looksLikeCollab) 10 else 6)
         val probeIdx = LinkedHashSet<Int>()
-        for (k in 0 until 6) probeIdx.add((k * (valid.size - 1)) / 5)
+        for (k in 0 until probeCount) {
+            val idx = if (probeCount <= 1) 0 else (k * (valid.size - 1)) / (probeCount - 1)
+            probeIdx.add(idx)
+        }
         val embMap = LinkedHashMap<Int, FloatArray>(valid.size)
         for (vi in probeIdx) {
             val (lineIdx, span) = valid[vi]
@@ -202,15 +206,23 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
                 if (sim < probeMinSim) probeMinSim = sim
             }
         }
-        val probeGate = if (looksLikeCollab) 0.52f else 0.34f
+        val probeGate = if (looksLikeCollab) 0.68f else 0.36f
         if (probeMinSim > probeGate) return emptySet()
 
-        // Probe detected genuinely distinct voices -> embed remaining lines (capped at 24)
-        val step = max(1, valid.size / 24)
-        for (vi in valid.indices step step) {
-            val (lineIdx, span) = valid[vi]
-            if (lineIdx !in embMap) {
-                runCatching { extractEmbedding(audio, span.first, span.second) }.getOrNull()?.let { embMap[lineIdx] = it }
+        // Embed all valid lines (up to 60 evenly sampled) so no singer lines get skipped
+        val maxEmbeds = 60
+        if (valid.size <= maxEmbeds) {
+            for ((lineIdx, span) in valid) {
+                if (lineIdx !in embMap) {
+                    runCatching { extractEmbedding(audio, span.first, span.second) }.getOrNull()?.let { embMap[lineIdx] = it }
+                }
+            }
+        } else {
+            for (k in 0 until maxEmbeds) {
+                val (lineIdx, span) = valid[(k * (valid.size - 1)) / (maxEmbeds - 1)]
+                if (lineIdx !in embMap) {
+                    runCatching { extractEmbedding(audio, span.first, span.second) }.getOrNull()?.let { embMap[lineIdx] = it }
+                }
             }
         }
         val embs = valid.mapNotNull { (idx, _) -> embMap[idx]?.let { idx to it } }
@@ -244,10 +256,10 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
 
         val count0 = assign.count { it == 0 }
         val count1 = assign.size - count0
-        val minCluster = max(2, (embs.size * 0.16).toInt())
+        val minCluster = max(2, (embs.size * 0.14).toInt())
         if (count0 < minCluster || count1 < minCluster) return emptySet()
 
-        val maxCentroidSim = if (looksLikeCollab) 0.56f else 0.42f
+        val maxCentroidSim = if (looksLikeCollab) 0.72f else 0.44f
         if (dot(c0, c1) > maxCentroidSim) return emptySet()
 
         var intra = 0.0; var inter = 0.0
@@ -256,7 +268,7 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
             val d0 = dot(e, c0); val d1 = dot(e, c1)
             if (assign[i] == 0) { intra += d0; inter += d1 } else { intra += d1; inter += d0 }
         }
-        val minSepGap = if (looksLikeCollab) 0.16 else 0.24
+        val minSepGap = if (looksLikeCollab) 0.10 else 0.22
         if ((intra - inter) / embs.size < minSepGap) return emptySet()
 
         val leftCluster = assign[0]
@@ -264,11 +276,18 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
         for (i in 1 until smoothed.lastIndex) {
             if (smoothed[i - 1] == smoothed[i + 1] && smoothed[i] != smoothed[i - 1]) {
                 val margin = abs(dot(embs[i].second, c0) - dot(embs[i].second, c1))
-                if (margin < 0.15f) smoothed[i] = smoothed[i - 1]
+                if (margin < 0.14f) smoothed[i] = smoothed[i - 1]
             }
         }
+        val clusterByLine = HashMap<Int, Int>(embs.size * 2)
+        for (i in embs.indices) clusterByLine[embs[i].first] = smoothed[i]
         val rightSet = HashSet<Int>()
-        for (i in embs.indices) if (smoothed[i] != leftCluster) rightSet.add(embs[i].first)
+        var lastCl = leftCluster
+        for ((lineIdx, _) in valid) {
+            val cl = clusterByLine[lineIdx] ?: lastCl
+            lastCl = cl
+            if (cl != leftCluster) rightSet.add(lineIdx)
+        }
         return rightSet
     }
 
