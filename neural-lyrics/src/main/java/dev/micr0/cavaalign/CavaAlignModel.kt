@@ -66,12 +66,13 @@ class CavaAlignModel private constructor(
 
     companion object {
         private const val CHUNK = 32 * 320       // attention chunk: 32 frames of 20 ms
-        private const val WINDOW_CHUNKS = 12
-        private const val CONTEXT_CHUNKS = 2
+        private const val WINDOW_CHUNKS = 14
+        private const val CONTEXT_CHUNKS = 1
         private const val VOCAB = 29
 
         private fun options(threads: Int) = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
+            setInterOpNumThreads(1)
             setCPUArenaAllocator(true)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)          // keeps memory flat on long recordings
             setMemoryPatternOptimization(true)

@@ -51,9 +51,9 @@ object AudioDecoder {
 
             // 2nd-order Butterworth HPF ~110 Hz (removes kick/sub-bass before vocal alignment)
             var hpfB0 = 1.0; var hpfB1 = 0.0; var hpfB2 = 0.0; var hpfA1 = 0.0; var hpfA2 = 0.0
-            var z1 = 0.0; var z2 = 0.0
+            var z1 = 0.0; var z2 = 0.0; var lpf = 0.0; var lpfAlpha = 0.4
             fun updateHpf(sr: Int) {
-                val w0 = 2.0 * PI * 110.0 / sr.coerceAtLeast(8000)
+                val w0 = 2.0 * PI * 160.0 / sr.coerceAtLeast(8000)
                 val c = cos(w0); val alpha = sin(w0) / sqrt(2.0)
                 val a0 = 1.0 + alpha
                 hpfB0 = ((1.0 + c) * 0.5) / a0
@@ -61,7 +61,9 @@ object AudioDecoder {
                 hpfB2 = ((1.0 + c) * 0.5) / a0
                 hpfA1 = (-2.0 * c) / a0
                 hpfA2 = (1.0 - alpha) / a0
-                z1 = 0.0; z2 = 0.0
+                z1 = 0.0; z2 = 0.0; lpf = 0.0
+                val rc = 2.0 * PI * 4600.0
+                lpfAlpha = rc / (rc + sr.coerceAtLeast(16000))
             }
             updateHpf(srcSr)
 
@@ -125,7 +127,8 @@ object AudioDecoder {
                                 val y = hpfB0 * x + z1
                                 z1 = hpfB1 * x - hpfA1 * y + z2
                                 z2 = hpfB2 * x - hpfA2 * y
-                                val cur = y.toFloat()
+                                lpf += lpfAlpha * (y - lpf)
+                                val cur = lpf.toFloat()
 
                                 if (!hasPrev) {
                                     prevSample = cur; hasPrev = true; continue
