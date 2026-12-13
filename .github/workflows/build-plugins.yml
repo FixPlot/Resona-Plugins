@@ -1,0 +1,81 @@
+name: Build & Release Resona Plugins
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-neural-lyrics:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache ONNX models
+        id: cache-models
+        uses: actions/cache@v4
+        with:
+          path: neural-lyrics/src/main/assets/models
+          key: neural-lyrics-models-v1
+
+      - name: Download ONNX models (CavaAlign + CAM++)
+        if: steps.cache-models.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p neural-lyrics/src/main/assets/models
+          curl -fsSL "https://huggingface.co/cava-reader/cavaalign-v1/resolve/main/cavaalign.onnx" \
+            -o neural-lyrics/src/main/assets/models/cavaalign.onnx
+          curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx" \
+            -o neural-lyrics/src/main/assets/models/campplus.onnx
+          ls -lh neural-lyrics/src/main/assets/models/
+
+      - name: Decode release keystore (optional)
+        if: ${{ secrets.PLUGIN_KEYSTORE_B64 != '' }}
+        run: |
+          echo "${{ secrets.PLUGIN_KEYSTORE_B64 }}" | base64 -d > "$RUNNER_TEMP/plugin.jks"
+          echo "PLUGIN_KEYSTORE_PATH=$RUNNER_TEMP/plugin.jks" >> "$GITHUB_ENV"
+
+      - name: Build Neural Lyrics APK
+        env:
+          PLUGIN_KEYSTORE_PASS: ${{ secrets.PLUGIN_KEYSTORE_PASS }}
+          PLUGIN_KEY_ALIAS: ${{ secrets.PLUGIN_KEY_ALIAS }}
+          PLUGIN_KEY_PASS: ${{ secrets.PLUGIN_KEY_PASS }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :neural-lyrics:assembleRelease --no-daemon
+
+      - name: Prepare release asset
+        id: pkg
+        run: |
+          VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' neural-lyrics/build.gradle.kts)
+          APK="Resona-NeuralLyrics-v${VER}.apk"
+          cp neural-lyrics/build/outputs/apk/release/neural-lyrics-release*.apk "$APK"
+          SHA=$(sha256sum "$APK" | awk '{print $1}')
+          SIZE=$(du -h "$APK" | awk '{print $1}')
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "Built $APK ($SIZE) SHA256=$SHA"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: neural-lyrics-v${{ steps.pkg.outputs.ver }}
+          name: Resona Neural Lyrics v${{ steps.pkg.outputs.ver }}
+          body: |
+            Companion APK plugin for **Resona** (Plugin API v1).
+            - **CavaAlign v1 (16 MB):** offline CTC syllable/word alignment (RU/EN + 33 languages)
+            - **CAM++ (30 MB):** automatic Left/Right duet vocal separation
+            - **Size:** ${{ steps.pkg.outputs.size }}
+            - **SHA-256:** `${{ steps.pkg.outputs.sha }}`
+          files: ${{ steps.pkg.outputs.apk }}
