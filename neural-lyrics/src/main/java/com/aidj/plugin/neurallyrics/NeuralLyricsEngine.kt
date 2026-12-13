@@ -72,7 +72,9 @@ object NeuralLyricsEngine {
         if (rawLines.isEmpty()) error("Empty lyrics")
 
         onProgress(0.05f)
-        val audio = AudioDecoder.decodeTo16kVocalMono(ctx, audioUri)
+        val decoded = AudioDecoder.decodeTo16kVocalPair(ctx, audioUri)
+        val audio = decoded.vocal
+        val rawMid = decoded.rawMid
         if (audio.size < AudioDecoder.TARGET_SR) error("Audio too short")
         val audioDurMs = (audio.size * 1000L) / AudioDecoder.TARGET_SR
         val trackDurMs = max(durationMs, audioDurMs)
@@ -156,42 +158,116 @@ object NeuralLyricsEngine {
                 val (baseStart, baseEnd, hardMax) = b
                 val tailMax = tailMaxMap[pos] ?: hardMax
                 val lineText = lo.optString("t").trim()
+                val hasBg = (lo.optJSONArray("bg")?.length() ?: 0) > 0
+                val standaloneBg = if (!hasBg) extractStandaloneBg(lineText) else null
+                val (leadTxt, trailBg) = if (!hasBg && standaloneBg == null) splitTrailingBg(lineText) else ((standaloneBg ?: lineText) to null)
+                val alignText = if (trailBg != null) "$leadTxt $trailBg" else (standaloneBg ?: lineText)
+
                 val prevFloor = if (prevLineStartMs >= 0L) min(prevLineEndMs, max(prevLineStartMs + 120L, baseStart - 30L)) else 0L
                 val hardMin = max(prevFloor, max(0L, baseStart - 140L)).coerceAtMost(max(0L, hardMax - 80L))
                 val winStartSec = max(0.0, max(prevFloor, baseStart - 220L) / 1000.0)
                 val winEndSec = min(audioDurMs / 1000.0, (hardMax + 140L) / 1000.0)
                 val reg = regions.firstOrNull { winStartSec >= it.startSec - 0.15 && winStartSec < it.endSec }
 
-                val words = if (reg != null && winEndSec > winStartSec + 0.12) {
+                var lineAudio = audio
+                var words = if (reg != null && winEndSec > winStartSec + 0.12) {
                     val sF = ((winStartSec - reg.startSec) * FPS).toInt().coerceIn(0, reg.em.frames)
                     val eF = ((winEndSec - reg.startSec) * FPS).toInt().coerceIn(sF, reg.em.frames)
                     if (eF - sF >= 6) {
-                        CavaAligner.fromText(lineText, params = params)
+                        CavaAligner.fromText(alignText, params = params)
                             .align(sliceEmissions(reg.em, sF, eF), offsetSec = reg.startSec + sF / FPS).words
                     } else emptyList()
                 } else emptyList()
 
-                val syls = buildLineSyllables(lineText, words, baseStart, min(baseEnd, hardMax), hardMin, hardMax, audio = audio, allowEnergyFallback = true, tailMaxMs = tailMax)
+                if (rawMid != null && winEndSec > winStartSec + 0.15) {
+                    val expChunks = alignText.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                        .sumOf { wordChunkRx.findAll(it).count().coerceAtLeast(1) }
+                    val goodMid = words.count { it.measured && it.endSec > it.startSec + 0.02 }
+                    if (expChunks >= 2 && goodMid.toFloat() / expChunks < 0.50f) {
+                        val rsSec = max(0.0, winStartSec - 0.25)
+                        val reSec = min(audioDurMs / 1000.0, winEndSec + 0.25)
+                        val rsSamp = (rsSec * AudioDecoder.TARGET_SR).toInt().coerceIn(0, rawMid.size)
+                        val reSamp = (reSec * AudioDecoder.TARGET_SR).toInt().coerceIn(rsSamp, rawMid.size)
+                        if (reSamp - rsSamp >= 1600) {
+                            val rawEm = cava.logProbs(rawMid.copyOfRange(rsSamp, reSamp))
+                            val realStartSec = rsSamp.toDouble() / AudioDecoder.TARGET_SR
+                            val rsF = ((winStartSec - realStartSec) * FPS).toInt().coerceIn(0, rawEm.frames)
+                            val reF = ((winEndSec - realStartSec) * FPS).toInt().coerceIn(rsF, rawEm.frames)
+                            if (reF - rsF >= 6) {
+                                val rawWords = CavaAligner.fromText(alignText, params = params)
+                                    .align(sliceEmissions(rawEm, rsF, reF), offsetSec = realStartSec + rsF / FPS).words
+                                val goodRaw = rawWords.count { it.measured && it.endSec > it.startSec + 0.02 }
+                                if (goodRaw > goodMid) {
+                                    words = rawWords
+                                    lineAudio = rawMid
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val effTailCap = if (standaloneBg != null || trailBg != null) hardMax else tailMax
+                val syls = buildLineSyllables(alignText, words, baseStart, min(baseEnd, hardMax), hardMin, hardMax, audio = lineAudio, allowEnergyFallback = true, tailMaxMs = effTailCap)
                 val rawFirst = syls.firstOrNull()?.optLong("s", baseStart) ?: baseStart
                 val refinedS = rawFirst.clamp(hardMin, min(max(hardMin, hardMax - 80L), baseStart + 240L))
                 val rawLast = syls.lastOrNull()?.optLong("e", baseEnd) ?: baseEnd
-                val effMax = max(hardMax, tailMax)
+                val effMax = max(hardMax, effTailCap)
                 val refinedE = rawLast.clamp(min(effMax, refinedS + 80L), effMax)
-                prevLineStartMs = refinedS
-                prevLineEndMs = refinedE
 
-                outLines.add(JSONObject(lo.toString()).apply {
-                    put("s", refinedS); put("e", refinedE)
-                    put("sy", JSONArray().apply { syls.forEach { put(it) } })
-                })
-                alignedSpans.add(pos to (refinedS to refinedE))
+                val canAttachStandalone = standaloneBg != null && outLines.isNotEmpty() &&
+                    !outLines.last().optBoolean("il", false) &&
+                    (outLines.last().optJSONArray("bg")?.length() ?: 0) < 2 &&
+                    (baseStart - outLines.last().optLong("e", 0L)) <= 2600L
+
+                val trailSplit = if (trailBg != null) splitSyllablesByLeadText(syls, leadTxt) else null
+
+                if (canAttachStandalone) {
+                    val bgObj = JSONObject().put("s", refinedS).put("e", refinedE)
+                        .put("t", standaloneBg!!)
+                        .put("sy", JSONArray().apply { syls.forEach { put(it) } })
+                    appendBgLine(outLines.last(), bgObj)
+                } else if (trailBg != null && trailSplit != null) {
+                    val (lSyls, bSyls) = trailSplit
+                    val lStart = (lSyls.firstOrNull()?.optLong("s", baseStart) ?: baseStart).clamp(hardMin, min(max(hardMin, hardMax - 80L), baseStart + 240L))
+                    val lEnd = (lSyls.lastOrNull()?.optLong("e", baseEnd) ?: baseEnd).clamp(min(hardMax, lStart + 80L), hardMax)
+                    val bStart = bSyls.first().optLong("s", lEnd)
+                    val bEnd = max(bStart + 60L, bSyls.last().optLong("e", bStart + 120L))
+                    val bgObj = JSONObject().put("s", bStart).put("e", bEnd)
+                        .put("t", trailBg)
+                        .put("sy", JSONArray().apply { bSyls.forEach { put(it) } })
+                    val lineObj = JSONObject(lo.toString()).apply {
+                        put("t", leadTxt); put("s", lStart); put("e", lEnd)
+                        put("sy", JSONArray().apply { lSyls.forEach { put(it) } })
+                    }
+                    appendBgLine(lineObj, bgObj)
+                    outLines.add(lineObj)
+                    alignedSpans.add(outLines.lastIndex to (lStart to lEnd))
+                    prevLineStartMs = lStart
+                    prevLineEndMs = lEnd
+                } else {
+                    prevLineStartMs = refinedS
+                    prevLineEndMs = refinedE
+                    outLines.add(JSONObject(lo.toString()).apply {
+                        put("s", refinedS); put("e", refinedE)
+                        put("sy", JSONArray().apply { syls.forEach { put(it) } })
+                    })
+                    alignedSpans.add(outLines.lastIndex to (refinedS to refinedE))
+                }
                 if (pos % 5 == 0) onProgress(0.70f + 0.14f * (pos.toFloat() / rawLines.size))
             }
         } else {
             val fullEm = cava.logProbs(audio)
             if (fullEm.frames < 10) error("No CTC emissions")
             onProgress(0.68f)
-            val lineTokens = realIndices.map { rawLines[it].optString("t").trim().split(Regex("\\s+")).filter { w -> w.isNotEmpty() } }
+            val parsedMeta = realIndices.map { idx ->
+                val rawT = rawLines[idx].optString("t").trim()
+                val hasBg = (rawLines[idx].optJSONArray("bg")?.length() ?: 0) > 0
+                val sBg = if (!hasBg) extractStandaloneBg(rawT) else null
+                val (lTxt, tBg) = if (!hasBg && sBg == null) splitTrailingBg(rawT) else ((sBg ?: rawT) to null)
+                val aTxt = if (tBg != null) "$lTxt $tBg" else (sBg ?: rawT)
+                Triple(sBg, lTxt to tBg, aTxt)
+            }
+            val lineTokens = parsedMeta.map { it.third.split(Regex("\\s+")).filter { w -> w.isNotEmpty() } }
             val fullText = lineTokens.joinToString(" ") { it.joinToString(" ") }
             val allWords = CavaAligner.fromText(fullText, params = AlignParams(freeTextPrefix = false, band = (fullText.length / 2).coerceIn(220, 480)))
                 .align(fullEm, offsetSec = 0.0).words
@@ -209,7 +285,8 @@ object NeuralLyricsEngine {
             for (pos in rawLines.indices) {
                 val lo = rawLines[pos]
                 if (pos !in realSet) { outLines.add(JSONObject(lo.toString())); continue }
-                val lineText = lo.optString("t").trim()
+                val (standaloneBg, leadPair, alignText) = parsedMeta[rIdx]
+                val (leadTxt, trailBg) = leadPair
                 val slice = lineSlices[rIdx]
                 val nextHintMs = if (rIdx + 1 < lineSlices.size) {
                     lineSlices[rIdx + 1].firstOrNull { it.measured && it.endSec > it.startSec + 0.02 }
@@ -218,15 +295,45 @@ object NeuralLyricsEngine {
                 rIdx++
                 val fallbackS = max(prevEnd, ((rIdx - 1).toDouble() / max(1, realIndices.size) * trackDurMs).toLong())
                 val fallbackE = min(trackDurMs, fallbackS + 3000L)
-                val syls = buildLineSyllables(lineText, slice, fallbackS, fallbackE, prevEnd, trackDurMs, nextHintMs, audio = audio)
+                val syls = buildLineSyllables(alignText, slice, fallbackS, fallbackE, prevEnd, trackDurMs, nextHintMs, audio = audio)
                 val sMs = syls.firstOrNull()?.optLong("s", fallbackS) ?: fallbackS
                 val eMs = max(sMs + 200L, syls.lastOrNull()?.optLong("e", fallbackE) ?: fallbackE)
                 prevEnd = eMs
-                outLines.add(JSONObject(lo.toString()).apply {
-                    put("s", sMs); put("e", eMs)
-                    put("sy", JSONArray().apply { syls.forEach { put(it) } })
-                })
-                alignedSpans.add(pos to (sMs to eMs))
+
+                val canAttachStandalone = standaloneBg != null && outLines.isNotEmpty() &&
+                    !outLines.last().optBoolean("il", false) &&
+                    (outLines.last().optJSONArray("bg")?.length() ?: 0) < 2 &&
+                    (sMs - outLines.last().optLong("e", 0L)) <= 2600L
+                val trailSplit = if (trailBg != null) splitSyllablesByLeadText(syls, leadTxt) else null
+
+                if (canAttachStandalone) {
+                    val bgObj = JSONObject().put("s", sMs).put("e", eMs)
+                        .put("t", standaloneBg!!)
+                        .put("sy", JSONArray().apply { syls.forEach { put(it) } })
+                    appendBgLine(outLines.last(), bgObj)
+                } else if (trailBg != null && trailSplit != null) {
+                    val (lSyls, bSyls) = trailSplit
+                    val lS = lSyls.firstOrNull()?.optLong("s", sMs) ?: sMs
+                    val lE = max(lS + 150L, lSyls.lastOrNull()?.optLong("e", eMs) ?: eMs)
+                    val bS = bSyls.first().optLong("s", lE)
+                    val bE = max(bS + 60L, bSyls.last().optLong("e", eMs))
+                    val bgObj = JSONObject().put("s", bS).put("e", bE)
+                        .put("t", trailBg)
+                        .put("sy", JSONArray().apply { bSyls.forEach { put(it) } })
+                    val lineObj = JSONObject(lo.toString()).apply {
+                        put("t", leadTxt); put("s", lS); put("e", lE)
+                        put("sy", JSONArray().apply { lSyls.forEach { put(it) } })
+                    }
+                    appendBgLine(lineObj, bgObj)
+                    outLines.add(lineObj)
+                    alignedSpans.add(outLines.lastIndex to (lS to lE))
+                } else {
+                    outLines.add(JSONObject(lo.toString()).apply {
+                        put("s", sMs); put("e", eMs)
+                        put("sy", JSONArray().apply { syls.forEach { put(it) } })
+                    })
+                    alignedSpans.add(outLines.lastIndex to (sMs to eMs))
+                }
             }
         }
 
@@ -237,9 +344,12 @@ object NeuralLyricsEngine {
             val rightLines = getCamModel(ctx)?.detectDuetRightLines(audio, alignedSpans, artistTag).orEmpty()
             if (rightLines.isNotEmpty()) {
                 duetApplied = true
-                for (idx in rightLines) outLines[idx].put("al", "R")
+                for (idx in rightLines) {
+                    if (idx in outLines.indices) setLineAlignRight(outLines[idx])
+                }
             }
         }
+        assignTagAlignments(outLines, artistTag)
 
         val finalLines = if (!hasLineTimings && outLines.none { it.optBoolean("il", false) }) {
             val withIl = ArrayList<JSONObject>(outLines.size + 8)
@@ -269,6 +379,83 @@ object NeuralLyricsEngine {
             put("cred", root.optString("cred", ""))
             put("lines", JSONArray().apply { finalLines.forEach { put(it) } })
         }.toString()
+    }
+
+    private val trailingBgRx = Regex("^(.+?)\\s*\\(([^()]{1,48})\\)\\s*$")
+    private val bgIgnoreRx = Regex("(?i)^(x?\\d+x?|\\d+\\s*раза?|припев|куплет|бридж|интро|аутро|chorus|verse|bridge|intro|outro|repeat|instrumental)$")
+
+    private fun extractStandaloneBg(text: String): String? {
+        val t = text.trim()
+        if (t.length < 3 || !t.startsWith('(') || !t.endsWith(')')) return null
+        val inner = t.substring(1, t.length - 1).trim()
+        if (inner.isEmpty() || '(' in inner || ')' in inner || inner.length > 48) return null
+        if (bgIgnoreRx.matches(inner)) return null
+        return if (inner.split(Regex("\\s+")).size <= 5) inner else null
+    }
+
+    private fun splitTrailingBg(text: String): Pair<String, String?> {
+        val t = text.trim()
+        val m = trailingBgRx.matchEntire(t) ?: return t to null
+        val lead = m.groupValues[1].trim()
+        val bg = m.groupValues[2].trim()
+        if (lead.isEmpty() || bg.isEmpty() || bgIgnoreRx.matches(bg)) return t to null
+        return if (bg.split(Regex("\\s+")).size <= 5) lead to bg else t to null
+    }
+
+    private fun splitSyllablesByLeadText(allSyls: List<JSONObject>, leadTxt: String): Pair<List<JSONObject>, List<JSONObject>>? {
+        val leadLen = leadTxt.count { !it.isWhitespace() }
+        if (leadLen <= 0 || allSyls.size < 2) return null
+        var acc = 0
+        var splitIdx = -1
+        for (i in allSyls.indices) {
+            acc += allSyls[i].optString("t").count { !it.isWhitespace() }
+            if (acc == leadLen) { splitIdx = i + 1; break }
+            if (acc > leadLen) return null
+        }
+        if (splitIdx <= 0 || splitIdx >= allSyls.size) return null
+        val leadSyls = allSyls.subList(0, splitIdx).map { JSONObject(it.toString()) }
+        leadSyls.last().put("sp", false)
+        val bgSyls = allSyls.subList(splitIdx, allSyls.size).map { JSONObject(it.toString()) }
+        return leadSyls to bgSyls
+    }
+
+    private fun setLineAlignRight(lineObj: JSONObject) {
+        lineObj.put("al", "R")
+        val bgArr = lineObj.optJSONArray("bg") ?: return
+        for (i in 0 until bgArr.length()) {
+            bgArr.optJSONObject(i)?.put("al", "R")
+        }
+    }
+
+    private fun appendBgLine(parent: JSONObject, bgObj: JSONObject) {
+        if (parent.optString("al") == "R") bgObj.put("al", "R")
+        val arr = parent.optJSONArray("bg") ?: JSONArray().also { parent.put("bg", it) }
+        arr.put(bgObj)
+    }
+
+    private fun assignTagAlignments(lines: List<JSONObject>, artistTag: String) {
+        val realIdx = lines.indices.filter {
+            !lines[it].optBoolean("il", false) &&
+            lines[it].optString("t").isNotBlank() &&
+            lines[it].optLong("s", -1L) >= 0L
+        }
+        if (realIdx.size < 4) return
+        val artistTokens = artistTag.lowercase()
+            .split(Regex("[^\\p{L}\\p{N}]+"))
+            .filter { it.length >= 3 }.toSet()
+        val genericTags = setOf("mp3", "prod", "мяу", "meow", "tag", "beats", "produced", "прод")
+        for (k in realIdx.indices) {
+            if (k >= 2 && k < realIdx.size - 2) continue
+            val ln = lines[realIdx[k]]
+            val txt = ln.optString("t").trim()
+            if (txt.split(Regex("\\s+")).size <= 4) {
+                val low = txt.lowercase()
+                val wordSet = low.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }.toSet()
+                if (artistTokens.any { low.contains(it) } || genericTags.any { it in wordSet }) {
+                    setLineAlignRight(ln)
+                }
+            }
+        }
     }
 
     private fun sliceEmissions(em: Emissions, startFrame: Int, endFrame: Int): Emissions {

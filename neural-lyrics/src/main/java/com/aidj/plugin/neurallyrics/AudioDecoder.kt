@@ -14,6 +14,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 object AudioDecoder {
+    data class DecodedAudio(val vocal: FloatArray, val rawMid: FloatArray?)
     const val TARGET_SR = 16000
     private const val MAX_SAMPLES = TARGET_SR * 720 // 12 min safety cap
     private const val STFT_N = 512
@@ -22,7 +23,9 @@ object AudioDecoder {
         sqrt(0.5 - 0.5 * cos(2.0 * PI * i / STFT_N)).toFloat()
     }
 
-    fun decodeTo16kVocalMono(ctx: Context, uri: Uri): FloatArray {
+    fun decodeTo16kVocalMono(ctx: Context, uri: Uri): FloatArray = decodeTo16kVocalPair(ctx, uri).vocal
+
+    fun decodeTo16kVocalPair(ctx: Context, uri: Uri): DecodedAudio {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -189,18 +192,24 @@ object AudioDecoder {
             }
             val trimmedMid = if (outLen == mid.size) mid else mid.copyOf(outLen)
             val trimmedSide = side?.let { if (outLen == it.size) it else it.copyOf(outLen) }
-            val result = if (trimmedSide != null) applySpectralCenterMask(trimmedMid, trimmedSide) else trimmedMid
-            var peak = 0f
-            for (v in result) { val a = abs(v); if (a > peak) peak = a }
-            if (peak > 0.005f) {
-                val gain = (0.92f / peak).coerceAtMost(6f)
-                for (i in result.indices) result[i] = (result[i] * gain).coerceIn(-1f, 1f)
-            }
-            return result
+            val vocal = if (trimmedSide != null) applySpectralCenterMask(trimmedMid, trimmedSide) else trimmedMid
+            val rawMid = if (vocal !== trimmedMid) trimmedMid else null
+            normalizePeak(vocal)
+            if (rawMid != null) normalizePeak(rawMid)
+            return DecodedAudio(vocal, rawMid)
         } finally {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             runCatching { extractor.release() }
+        }
+    }
+
+    private fun normalizePeak(arr: FloatArray) {
+        var peak = 0f
+        for (v in arr) { val a = abs(v); if (a > peak) peak = a }
+        if (peak > 0.005f) {
+            val gain = (0.92f / peak).coerceAtMost(6f)
+            for (i in arr.indices) arr[i] = (arr[i] * gain).coerceIn(-1f, 1f)
         }
     }
 
@@ -229,9 +238,7 @@ object AudioDecoder {
             for (k in 0..half) {
                 val mp = mRe[k] * mRe[k] + mIm[k] * mIm[k]
                 val sp = sRe[k] * sRe[k] + sIm[k] * sIm[k]
-                val sideSub = if (k <= 83) 0.72f else 0.38f
-                val floorG = if (k <= 83) 0.28f else 0.44f
-                val g = ((mp - sideSub * sp) / (mp + 0.18f * sp + 1e-9f)).coerceIn(floorG, 1.0f)
+                val g = ((mp - 0.85f * sp) / (mp + 0.15f * sp + 1e-9f)).coerceIn(0.22f, 1.0f)
                 mRe[k] *= g; mIm[k] *= g
                 if (k in 1 until half) {
                     mRe[STFT_N - k] = mRe[k]; mIm[STFT_N - k] = -mIm[k]
