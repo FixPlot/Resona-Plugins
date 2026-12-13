@@ -20,6 +20,8 @@ jobs:
           java-version: 17
 
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
       - name: Cache ONNX models
         id: cache-models
@@ -53,8 +55,7 @@ jobs:
           PLUGIN_KEY_ALIAS: ${{ secrets.PLUGIN_KEY_ALIAS }}
           PLUGIN_KEY_PASS: ${{ secrets.PLUGIN_KEY_PASS }}
         run: |
-          chmod +x gradlew
-          ./gradlew :neural-lyrics:assembleRelease --no-daemon
+          gradle :neural-lyrics:assembleRelease --no-daemon
 
       - name: Prepare release asset
         id: pkg
