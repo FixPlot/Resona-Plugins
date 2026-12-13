@@ -45,6 +45,7 @@ class NeuralLyricsService : Service() {
                             val uriStr = data.getString("audioUri").orEmpty()
                             val lyricsJson = data.getString("lyricsJson").orEmpty()
                             val durMs = data.getLong("durationMs", 0L)
+                            val artist = data.getString("artist").orEmpty()
                             if (uriStr.isBlank() || lyricsJson.isBlank()) error("Missing audioUri or lyricsJson")
 
                             var lastSent = -1f
@@ -52,7 +53,8 @@ class NeuralLyricsService : Service() {
                                 ctx = applicationContext,
                                 audioUri = Uri.parse(uriStr),
                                 lyricsJsonRaw = lyricsJson,
-                                durationMs = durMs
+                                durationMs = durMs,
+                                artistTag = artist
                             ) { p ->
                                 if (p - lastSent >= 0.04f || p >= 0.98f) {
                                     lastSent = p

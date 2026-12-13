@@ -5,6 +5,7 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import java.nio.FloatBuffer
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.ln
 import kotlin.math.max
@@ -13,13 +14,15 @@ import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
+class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
     private val session: OrtSession = env.createSession(
         modelPath,
         OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
-            setCPUArenaAllocator(false)
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setCPUArenaAllocator(true)
+            setMemoryPatternOptimization(true)
         }
     )
     private val inputName: String = session.inputNames.first()
@@ -30,6 +33,8 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
         private const val HOP = 160
         private const val N_FFT = 512
         private const val N_MELS = 80
+        private const val MAX_CLIP_SAMPLES = SR * 7 / 2 // 3.5s cap per line
+        private val collabRx = Regex("""(?i)(,|&|feat\.?|ft\.?|×|\sx\s|\sи\s|/|\+)""")
         private val poveyWin = FloatArray(FRAME_LEN) { i ->
             (0.5 - 0.5 * cos(2.0 * PI * i / (FRAME_LEN - 1))).pow(0.85).toFloat()
         }
@@ -58,7 +63,7 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
             }
         }
 
-        private fun fftMagSq(re: FloatArray, im: FloatArray) {
+        private fun fftInPlace(re: FloatArray, im: FloatArray) {
             val n = re.size
             var j = 0
             for (i in 1 until n) {
@@ -101,6 +106,7 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
         val out = FloatArray(frames * N_MELS)
         val re = FloatArray(N_FFT); val im = FloatArray(N_FFT)
         val nBins = N_FFT / 2 + 1
+        val powSpec = FloatArray(nBins)
         val means = DoubleArray(N_MELS)
 
         for (t in 0 until frames) {
@@ -113,8 +119,8 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
                 prev = cur
                 re[i] = pe * poveyWin[i]
             }
-            fftMagSq(re, im)
-            val powSpec = FloatArray(nBins) { k -> re[k] * re[k] + im[k] * im[k] }
+            fftInPlace(re, im)
+            for (k in 0 until nBins) powSpec[k] = re[k] * re[k] + im[k] * im[k]
             val rowOff = t * N_MELS
             for (m in 0 until N_MELS) {
                 val bank = melBank[m]
@@ -128,7 +134,6 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
                 means[m] += lv
             }
         }
-        // CMN (per-utterance mean normalization required by 3D-Speaker CAM++)
         for (m in 0 until N_MELS) means[m] /= frames
         for (t in 0 until frames) {
             val rowOff = t * N_MELS
@@ -139,8 +144,9 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
 
     private fun extractEmbedding(audio: FloatArray, startMs: Long, endMs: Long): FloatArray? {
         val s = ((startMs * SR) / 1000L).toInt().coerceIn(0, audio.size)
-        val e = ((endMs * SR) / 1000L).toInt().coerceIn(s, audio.size)
-        if (e - s < SR / 2) return null
+        val rawE = ((endMs * SR) / 1000L).toInt().coerceIn(s, audio.size)
+        val e = min(rawE, s + MAX_CLIP_SAMPLES)
+        if (e - s < SR * 3 / 5) return null
         val (fb, frames) = computeFbank(audio, s, e)
         if (frames < 12) return null
         val shape = longArrayOf(1L, frames.toLong(), N_MELS.toLong())
@@ -160,16 +166,15 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
         return raw
     }
 
-    /** Returns map of lineIndex -> true if RIGHT vocalist, or emptyMap if solo / uncertain. */
-    fun detectDuetRightLines(audio: FloatArray, lineSpans: List<Pair<Int, Pair<Long, Long>>>): Set<Int> {
-        if (lineSpans.size < 6) return emptySet()
-        val embs = ArrayList<Pair<Int, FloatArray>>()
-        for ((idx, span) in lineSpans) {
-            if (span.second - span.first < 650L) continue
-            runCatching { extractEmbedding(audio, span.first, span.second) }.getOrNull()?.let { embs.add(idx to it) }
-        }
-        if (embs.size < 6) return emptySet()
+    fun detectDuetRightLines(
+        audio: FloatArray,
+        lineSpans: List<Pair<Int, Pair<Long, Long>>>,
+        artistTag: String = ""
+    ): Set<Int> {
+        val valid = lineSpans.filter { it.second.second - it.second.first >= 750L }
+        if (valid.size < 6) return emptySet()
 
+        val looksLikeCollab = collabRx.containsMatchIn(artistTag)
         fun dot(a: FloatArray, b: FloatArray): Float {
             var s = 0f; for (i in a.indices) s += a[i] * b[i]; return s
         }
@@ -179,7 +184,38 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
             return FloatArray(v.size) { v[it] * inv }
         }
 
-        // Seed 2 centroids with farthest pair
+        // Fast 6-line probe: exits in ~2s on solo tracks without running CAM++ on every line
+        val probeIdx = LinkedHashSet<Int>()
+        for (k in 0 until 6) probeIdx.add((k * (valid.size - 1)) / 5)
+        val embMap = LinkedHashMap<Int, FloatArray>(valid.size)
+        for (vi in probeIdx) {
+            val (lineIdx, span) = valid[vi]
+            runCatching { extractEmbedding(audio, span.first, span.second) }.getOrNull()?.let { embMap[lineIdx] = it }
+        }
+        val probeList = embMap.values.toList()
+        if (probeList.size < 4) return emptySet()
+
+        var probeMinSim = Float.MAX_VALUE
+        for (i in probeList.indices) {
+            for (j in i + 1 until probeList.size) {
+                val sim = dot(probeList[i], probeList[j])
+                if (sim < probeMinSim) probeMinSim = sim
+            }
+        }
+        val probeGate = if (looksLikeCollab) 0.52f else 0.34f
+        if (probeMinSim > probeGate) return emptySet()
+
+        // Probe detected genuinely distinct voices -> embed remaining lines (capped at 24)
+        val step = max(1, valid.size / 24)
+        for (vi in valid.indices step step) {
+            val (lineIdx, span) = valid[vi]
+            if (lineIdx !in embMap) {
+                runCatching { extractEmbedding(audio, span.first, span.second) }.getOrNull()?.let { embMap[lineIdx] = it }
+            }
+        }
+        val embs = valid.mapNotNull { (idx, _) -> embMap[idx]?.let { idx to it } }
+        if (embs.size < 6) return emptySet()
+
         var seedA = 0; var seedB = 1; var minSim = Float.MAX_VALUE
         for (i in embs.indices) {
             for (j in i + 1 until embs.size) {
@@ -187,8 +223,6 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
                 if (sim < minSim) { minSim = sim; seedA = i; seedB = j }
             }
         }
-        if (minSim > 0.55f) return emptySet()
-
         val dim = embs[0].second.size
         var c0 = embs[seedA].second.copyOf()
         var c1 = embs[seedB].second.copyOf()
@@ -210,11 +244,11 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
 
         val count0 = assign.count { it == 0 }
         val count1 = assign.size - count0
-        val minCluster = max(2, (embs.size * 0.14).toInt())
+        val minCluster = max(2, (embs.size * 0.16).toInt())
         if (count0 < minCluster || count1 < minCluster) return emptySet()
 
-        val centroidSim = dot(c0, c1)
-        if (centroidSim > 0.58f) return emptySet()
+        val maxCentroidSim = if (looksLikeCollab) 0.56f else 0.42f
+        if (dot(c0, c1) > maxCentroidSim) return emptySet()
 
         var intra = 0.0; var inter = 0.0
         for (i in embs.indices) {
@@ -222,18 +256,15 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 2) : AutoCloseable {
             val d0 = dot(e, c0); val d1 = dot(e, c1)
             if (assign[i] == 0) { intra += d0; inter += d1 } else { intra += d1; inter += d0 }
         }
-        val sepGap = (intra - inter) / embs.size
-        if (sepGap < 0.16) return emptySet()
+        val minSepGap = if (looksLikeCollab) 0.16 else 0.24
+        if ((intra - inter) / embs.size < minSepGap) return emptySet()
 
-        // First vocalist chronologically is LEFT; the other is RIGHT
         val leftCluster = assign[0]
-        // Smooth isolated 1-line flips with weak margin
         val smoothed = assign.copyOf()
         for (i in 1 until smoothed.lastIndex) {
             if (smoothed[i - 1] == smoothed[i + 1] && smoothed[i] != smoothed[i - 1]) {
-                val e = embs[i].second
-                val margin = kotlin.math.abs(dot(e, c0) - dot(e, c1))
-                if (margin < 0.12f) smoothed[i] = smoothed[i - 1]
+                val margin = abs(dot(embs[i].second, c0) - dot(embs[i].second, c1))
+                if (margin < 0.15f) smoothed[i] = smoothed[i - 1]
             }
         }
         val rightSet = HashSet<Int>()

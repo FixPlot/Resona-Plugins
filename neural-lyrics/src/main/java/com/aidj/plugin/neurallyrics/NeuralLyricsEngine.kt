@@ -24,6 +24,8 @@ object NeuralLyricsEngine {
     )
     private val wordChunkRx = Regex("[\\p{L}\\p{N}']+")
 
+    private data class VocalRegion(val startSec: Double, val endSec: Double, val em: Emissions)
+
     @Volatile private var cachedCava: CavaAlignModel? = null
     @Volatile private var cachedCam: SpeakerDuetAnalyzer? = null
     private val modelLock = Any()
@@ -51,7 +53,8 @@ object NeuralLyricsEngine {
     private fun getCamModel(ctx: Context): SpeakerDuetAnalyzer? = synchronized(modelLock) {
         cachedCam ?: runCatching {
             val f = ensureAssetFile(ctx, "models/campplus.onnx", "campplus.onnx")
-            SpeakerDuetAnalyzer(f.absolutePath, 2).also { cachedCam = it }
+            val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            SpeakerDuetAnalyzer(f.absolutePath, threads).also { cachedCam = it }
         }.getOrNull()
     }
 
@@ -60,6 +63,7 @@ object NeuralLyricsEngine {
         audioUri: Uri,
         lyricsJsonRaw: String,
         durationMs: Long,
+        artistTag: String = "",
         onProgress: (Float) -> Unit
     ): String {
         val root = JSONObject(lyricsJsonRaw)
@@ -73,12 +77,8 @@ object NeuralLyricsEngine {
         val audioDurMs = (audio.size * 1000L) / AudioDecoder.TARGET_SR
         val trackDurMs = max(durationMs, audioDurMs)
 
-        onProgress(0.22f)
+        onProgress(0.18f)
         val cava = getCavaModel(ctx)
-        val fullEm = cava.logProbs(audio)
-        if (fullEm.frames < 10) error("No CTC emissions")
-        onProgress(0.62f)
-
         val realIndices = rawLines.indices.filter { !rawLines[it].optBoolean("il", false) && rawLines[it].optString("t").isNotBlank() }
         val syncedStarts = realIndices.map { rawLines[it].optLong("s", -1L) }.filter { it >= 0L }
         val hasLineTimings = syncedStarts.size >= 2 && syncedStarts.toSet().size >= 2 && (syncedStarts.maxOrNull() ?: 0L) >= 1500L
@@ -87,74 +87,105 @@ object NeuralLyricsEngine {
         val alignedSpans = ArrayList<Pair<Int, Pair<Long, Long>>>()
 
         if (hasLineTimings) {
-            val params = AlignParams(freeTextPrefix = false, band = 512)
-            for (pos in rawLines.indices) {
+            val bounds = HashMap<Int, Triple<Long, Long, Long>>(realIndices.size)
+            val rawIntervals = ArrayList<Pair<Long, Long>>(realIndices.size)
+            for (rPos in realIndices.indices) {
+                val pos = realIndices[rPos]
                 val lo = rawLines[pos]
-                if (lo.optBoolean("il", false) || lo.optString("t").isBlank()) {
-                    outLines.add(JSONObject(lo.toString()))
-                    continue
-                }
-                val lineText = lo.optString("t").trim()
                 val baseStart = lo.optLong("s", 0L).coerceIn(0L, trackDurMs)
-                val nextRealStart = ((pos + 1) until rawLines.size)
-                    .firstOrNull { !rawLines[it].optBoolean("il", false) && rawLines[it].optLong("s", -1L) > baseStart }
-                    ?.let { rawLines[it].optLong("s", -1L) }
+                val nextStart = if (rPos + 1 < realIndices.size) rawLines[realIndices[rPos + 1]].optLong("s", -1L) else -1L
                 val rawEnd = lo.optLong("e", -1L)
                 val baseEnd = when {
-                    rawEnd > baseStart + 250L -> rawEnd
-                    nextRealStart != null -> nextRealStart
-                    else -> min(trackDurMs, baseStart + 6500L)
-                }.coerceIn(baseStart + 300L, trackDurMs)
+                    rawEnd > baseStart + 250L && (nextStart <= baseStart || rawEnd <= nextStart) -> rawEnd
+                    nextStart > baseStart + 200L -> nextStart - 30L
+                    else -> min(trackDurMs, baseStart + 6000L)
+                }.coerceIn(baseStart + 250L, trackDurMs)
+                val hardMax = if (nextStart > baseStart + 200L) min(trackDurMs, nextStart - 25L) else min(trackDurMs, baseEnd + 240L)
+                bounds[pos] = Triple(baseStart, baseEnd, max(baseStart + 220L, hardMax))
+                rawIntervals.add(max(0L, baseStart - 320L) to min(audioDurMs, hardMax + 320L))
+            }
 
-                val winStartSec = max(0.0, (baseStart - 550L) / 1000.0)
-                val winEndSec = min(fullEm.frames / FPS, (baseEnd + 750L) / 1000.0)
-                val sFrame = (winStartSec * FPS).toInt().coerceIn(0, fullEm.frames)
-                val eFrame = (winEndSec * FPS).toInt().coerceIn(sFrame, fullEm.frames)
+            val merged = ArrayList<Pair<Long, Long>>()
+            for (iv in rawIntervals.sortedBy { it.first }) {
+                if (merged.isEmpty() || iv.first > merged.last().second + 2500L) merged.add(iv)
+                else merged[merged.lastIndex] = merged.last().first to max(merged.last().second, iv.second)
+            }
+            val totalSpanMs = merged.sumOf { max(1L, it.second - it.first) }.toDouble()
+            var doneMs = 0.0
+            val regions = ArrayList<VocalRegion>(merged.size)
+            for ((rS, rE) in merged) {
+                val sSamp = ((rS * AudioDecoder.TARGET_SR) / 1000L).toInt().coerceIn(0, audio.size)
+                val eSamp = ((rE * AudioDecoder.TARGET_SR) / 1000L).toInt().coerceIn(sSamp, audio.size)
+                if (eSamp - sSamp >= 1600) {
+                    val slice = if (sSamp == 0 && eSamp == audio.size) audio else audio.copyOfRange(sSamp, eSamp)
+                    regions.add(VocalRegion(sSamp.toDouble() / AudioDecoder.TARGET_SR, eSamp.toDouble() / AudioDecoder.TARGET_SR, cava.logProbs(slice)))
+                }
+                doneMs += max(1L, rE - rS)
+                onProgress((0.18f + 0.52f * (doneMs / totalSpanMs).toFloat()).coerceIn(0.18f, 0.70f))
+            }
 
-                val words = if (eFrame - sFrame >= 6) {
-                    val subEm = sliceEmissions(fullEm, sFrame, eFrame)
-                    val res = CavaAligner.fromText(lineText, params = params).align(subEm, offsetSec = sFrame / FPS)
-                    res.words
+            val params = AlignParams(freeTextPrefix = false, band = 256)
+            var prevLineEndMs = 0L
+            for (pos in rawLines.indices) {
+                val lo = rawLines[pos]
+                val b = bounds[pos]
+                if (b == null) { outLines.add(JSONObject(lo.toString())); continue }
+                val (baseStart, baseEnd, hardMax) = b
+                val lineText = lo.optString("t").trim()
+                val hardMin = max(prevLineEndMs, max(0L, baseStart - 140L)).coerceAtMost(max(0L, hardMax - 200L))
+                val winStartSec = max(0.0, max(prevLineEndMs, baseStart - 220L) / 1000.0)
+                val winEndSec = min(audioDurMs / 1000.0, (hardMax + 140L) / 1000.0)
+                val reg = regions.firstOrNull { winStartSec >= it.startSec - 0.15 && winStartSec < it.endSec }
+
+                val words = if (reg != null && winEndSec > winStartSec + 0.12) {
+                    val sF = ((winStartSec - reg.startSec) * FPS).toInt().coerceIn(0, reg.em.frames)
+                    val eF = ((winEndSec - reg.startSec) * FPS).toInt().coerceIn(sF, reg.em.frames)
+                    if (eF - sF >= 6) {
+                        CavaAligner.fromText(lineText, params = params)
+                            .align(sliceEmissions(reg.em, sF, eF), offsetSec = reg.startSec + sF / FPS).words
+                    } else emptyList()
                 } else emptyList()
 
-                val syls = buildLineSyllables(lineText, words, baseStart, baseEnd)
-                val refinedS = syls.firstOrNull()?.optLong("s", baseStart) ?: baseStart
-                val refinedE = max(refinedS + 180L, syls.lastOrNull()?.optLong("e", baseEnd) ?: baseEnd)
-                val nextObj = JSONObject(lo.toString()).apply {
-                    put("s", refinedS)
-                    put("e", refinedE)
+                val syls = buildLineSyllables(lineText, words, baseStart, min(baseEnd, hardMax), hardMin, hardMax)
+                val rawFirst = syls.firstOrNull()?.optLong("s", baseStart) ?: baseStart
+                val refinedS = rawFirst.coerceIn(hardMin, min(hardMax - 150L, baseStart + 240L).coerceAtLeast(hardMin))
+                val rawLast = syls.lastOrNull()?.optLong("e", baseEnd) ?: baseEnd
+                val refinedE = rawLast.coerceIn(refinedS + 160L, hardMax)
+                prevLineEndMs = refinedE
+
+                outLines.add(JSONObject(lo.toString()).apply {
+                    put("s", refinedS); put("e", refinedE)
                     put("sy", JSONArray().apply { syls.forEach { put(it) } })
-                }
-                outLines.add(nextObj)
+                })
                 alignedSpans.add(pos to (refinedS to refinedE))
-                if (pos % 4 == 0) onProgress(0.62f + 0.22f * (pos.toFloat() / rawLines.size))
+                if (pos % 5 == 0) onProgress(0.70f + 0.14f * (pos.toFloat() / rawLines.size))
             }
         } else {
-            // Unsynced lyrics -> full-track neural alignment!
+            val fullEm = cava.logProbs(audio)
+            if (fullEm.frames < 10) error("No CTC emissions")
+            onProgress(0.68f)
             val lineTokens = realIndices.map { rawLines[it].optString("t").trim().split(Regex("\\s+")).filter { w -> w.isNotEmpty() } }
             val fullText = lineTokens.joinToString(" ") { it.joinToString(" ") }
-            val params = AlignParams(freeTextPrefix = false, band = 1024)
-            val res = CavaAligner.fromText(fullText, params = params).align(fullEm, offsetSec = 0.0)
-            val allWords = res.words
+            val allWords = CavaAligner.fromText(fullText, params = AlignParams(freeTextPrefix = false, band = 1024))
+                .align(fullEm, offsetSec = 0.0).words
             var cursor = 0
             val realSet = realIndices.toHashSet()
             var rIdx = 0
+            var prevEnd = 0L
             for (pos in rawLines.indices) {
                 val lo = rawLines[pos]
-                if (pos !in realSet) {
-                    outLines.add(JSONObject(lo.toString()))
-                    continue
-                }
+                if (pos !in realSet) { outLines.add(JSONObject(lo.toString())); continue }
                 val lineText = lo.optString("t").trim()
                 val dispWords = lineTokens[rIdx++]
                 val subCount = dispWords.sumOf { wordChunkRx.findAll(it).count().coerceAtLeast(1) }
                 val slice = if (cursor < allWords.size) allWords.subList(cursor, min(allWords.size, cursor + subCount)) else emptyList()
                 cursor = min(allWords.size, cursor + subCount)
-                val fallbackS = ((rIdx - 1).toDouble() / max(1, realIndices.size) * trackDurMs).toLong()
+                val fallbackS = max(prevEnd, ((rIdx - 1).toDouble() / max(1, realIndices.size) * trackDurMs).toLong())
                 val fallbackE = min(trackDurMs, fallbackS + 3000L)
-                val syls = buildLineSyllables(lineText, slice, fallbackS, fallbackE)
+                val syls = buildLineSyllables(lineText, slice, fallbackS, fallbackE, prevEnd, trackDurMs)
                 val sMs = syls.firstOrNull()?.optLong("s", fallbackS) ?: fallbackS
                 val eMs = max(sMs + 200L, syls.lastOrNull()?.optLong("e", fallbackE) ?: fallbackE)
+                prevEnd = eMs
                 outLines.add(JSONObject(lo.toString()).apply {
                     put("s", sMs); put("e", eMs)
                     put("sy", JSONArray().apply { syls.forEach { put(it) } })
@@ -163,12 +194,11 @@ object NeuralLyricsEngine {
             }
         }
 
-        onProgress(0.86f)
-        // Duet Left/Right vocal separation via CAM++ (only if lyrics don't already have R lines)
+        onProgress(0.85f)
         val alreadyHasDuet = outLines.any { it.optString("al") == "R" }
         var duetApplied = false
         if (!alreadyHasDuet && alignedSpans.size >= 6) {
-            val rightLines = getCamModel(ctx)?.detectDuetRightLines(audio, alignedSpans).orEmpty()
+            val rightLines = getCamModel(ctx)?.detectDuetRightLines(audio, alignedSpans, artistTag).orEmpty()
             if (rightLines.isNotEmpty()) {
                 duetApplied = true
                 for (idx in rightLines) outLines[idx].put("al", "R")
@@ -195,42 +225,56 @@ object NeuralLyricsEngine {
         return out
     }
 
+    private fun isVocalization(word: String): Boolean {
+        val clean = word.trim { !it.isLetter() && it != '-' }
+        if (!clean.contains('-')) return false
+        val parts = clean.split('-').filter { it.isNotEmpty() }
+        return parts.size >= 2 && parts.all { it.length <= 2 }
+    }
+
     private fun buildLineSyllables(
         lineText: String,
         measured: List<MeasuredWordTiming>,
         fallbackStartMs: Long,
-        fallbackEndMs: Long
+        fallbackEndMs: Long,
+        hardMinMs: Long,
+        hardMaxMs: Long
     ): List<JSONObject> {
         val displayWords = lineText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (displayWords.isEmpty()) return emptyList()
 
         val rawRanges = Array<Pair<Long, Long>?>(displayWords.size) { null }
-        if (measured.size == displayWords.size) {
-            for (i in displayWords.indices) {
-                val m = measured[i]
-                if (m.endSec > m.startSec + 0.015) {
-                    rawRanges[i] = (m.startSec * 1000.0).roundToLong() to (m.endSec * 1000.0).roundToLong()
-                }
-            }
-        } else if (measured.isNotEmpty()) {
-            var mi = 0
-            for (i in displayWords.indices) {
-                val cnt = wordChunkRx.findAll(displayWords[i]).count().coerceAtLeast(1)
-                var sMs = Long.MAX_VALUE; var eMs = Long.MIN_VALUE
-                repeat(cnt) {
-                    if (mi < measured.size) {
-                        val m = measured[mi++]
-                        if (m.endSec > m.startSec + 0.01) {
-                            sMs = min(sMs, (m.startSec * 1000.0).roundToLong())
-                            eMs = max(eMs, (m.endSec * 1000.0).roundToLong())
-                        }
+        val useDirect = measured.size == displayWords.size
+        var mi = 0
+        var lastGoodEnd = hardMinMs - 50L
+        for (i in displayWords.indices) {
+            val w = displayWords[i]
+            val cnt = if (useDirect) 1 else wordChunkRx.findAll(w).count().coerceAtLeast(1)
+            var sMs = Long.MAX_VALUE; var eMs = Long.MIN_VALUE; var goodCount = 0
+            repeat(cnt) {
+                if (mi < measured.size) {
+                    val m = measured[mi++]
+                    if (m.measured && m.endSec > m.startSec + 0.025) {
+                        sMs = min(sMs, (m.startSec * 1000.0).roundToLong())
+                        eMs = max(eMs, (m.endSec * 1000.0).roundToLong())
+                        goodCount++
                     }
                 }
-                if (sMs < eMs) rawRanges[i] = sMs to eMs
+            }
+            if (goodCount > 0 && !isVocalization(w)) {
+                val cs = sMs.coerceIn(hardMinMs, hardMaxMs)
+                val ce = eMs.coerceIn(cs, hardMaxMs)
+                val dur = ce - cs
+                val minExpected = if (w.length >= 6) 110L else 40L
+                val maxExpected = if (i == displayWords.lastIndex) 3500L else 2000L
+                if (dur in minExpected..maxExpected && cs >= lastGoodEnd - 40L) {
+                    val ns = max(cs, lastGoodEnd)
+                    val ne = max(ns + 40L, ce).coerceAtMost(hardMaxMs)
+                    if (ne > ns + 25L) { rawRanges[i] = ns to ne; lastGoodEnd = ne }
+                }
             }
         }
 
-        // Fill unmeasured gaps monotonically
         val filled = Array(displayWords.size) { 0L to 0L }
         var i = 0
         while (i < displayWords.size) {
@@ -238,30 +282,32 @@ object NeuralLyricsEngine {
             if (r != null) { filled[i] = r; i++; continue }
             var j = i
             while (j < displayWords.size && rawRanges[j] == null) j++
-            val gapStart = if (i > 0) filled[i - 1].second else fallbackStartMs
-            val gapEnd = max(gapStart + 120L * (j - i), if (j < displayWords.size) rawRanges[j]!!.first else fallbackEndMs)
+            val gapStart = if (i > 0) filled[i - 1].second else fallbackStartMs.coerceIn(hardMinMs, hardMaxMs)
+            val targetEnd = if (j < displayWords.size) rawRanges[j]!!.first else fallbackEndMs.coerceIn(gapStart + 100L, hardMaxMs)
+            val gapEnd = max(gapStart + 45L * (j - i), targetEnd).coerceAtMost(hardMaxMs)
             val weights = (i until j).map { displayWords[it].length.coerceAtLeast(1) }
             val totalW = weights.sum().coerceAtLeast(1)
             var cur = gapStart
             for (k in i until j) {
-                val dur = ((gapEnd - gapStart) * weights[k - i].toDouble() / totalW).roundToLong().coerceAtLeast(50L)
-                filled[k] = cur to min(gapEnd, cur + dur)
+                val isLast = k == j - 1
+                val dur = ((gapEnd - gapStart) * weights[k - i].toDouble() / totalW).roundToLong().coerceAtLeast(35L)
+                val end = if (isLast) gapEnd else min(gapEnd, cur + dur)
+                filled[k] = cur to max(cur + 25L, end).coerceAtMost(hardMaxMs)
                 cur = filled[k].second
             }
             i = j
         }
 
-        // Split each word into syllables proportionally
         val out = ArrayList<JSONObject>(displayWords.size * 2)
-        var prevEnd = 0L
+        var prevEnd = hardMinMs
         for (wi in displayWords.indices) {
             val word = displayWords[wi]
             val isLastWord = wi == displayWords.lastIndex
-            val wS = max(prevEnd, filled[wi].first.coerceAtLeast(0L))
-            val wE = max(wS + 55L, filled[wi].second)
+            val wS = max(prevEnd, filled[wi].first).coerceAtMost(max(hardMinMs, hardMaxMs - 30L))
+            val wE = max(wS + 30L, filled[wi].second).coerceAtMost(hardMaxMs)
             prevEnd = wE
-            val parts = splitWordIntoSyllables(word)
-            if (parts.size <= 1) {
+            val parts = if (isVocalization(word)) listOf(word) else splitWordIntoSyllables(word)
+            if (parts.size <= 1 || (wE - wS) < 90L) {
                 out.add(JSONObject().put("t", word).put("s", wS).put("e", wE).put("sp", !isLastWord))
             } else {
                 val totalW = parts.sumOf { it.length + 0.35 }
@@ -269,9 +315,10 @@ object NeuralLyricsEngine {
                 for (si in parts.indices) {
                     val isLastSyl = si == parts.lastIndex
                     val frac = (parts[si].length + 0.35) / totalW
-                    val end = if (isLastSyl) wE else min(wE - 30L * (parts.lastIndex - si), cur + max(35L, ((wE - wS) * frac).roundToLong()))
-                    out.add(JSONObject().put("t", parts[si]).put("s", cur).put("e", max(cur + 25L, end)).put("sp", isLastSyl && !isLastWord))
-                    cur = max(cur + 25L, end)
+                    val rawEnd = cur + max(30L, ((wE - wS) * frac).roundToLong())
+                    val end = if (isLastSyl) wE else min(wE - 25L * (parts.lastIndex - si), rawEnd).coerceAtLeast(cur + 25L)
+                    out.add(JSONObject().put("t", parts[si]).put("s", cur).put("e", min(wE, end)).put("sp", isLastSyl && !isLastWord))
+                    cur = min(wE, end)
                 }
             }
         }
@@ -292,10 +339,7 @@ object NeuralLyricsEngine {
         for (k in 0 until vowelIdx.lastIndex) {
             val v1 = vowelIdx[k]; val v2 = vowelIdx[k + 1]
             val cut = if (v2 - v1 <= 2) v1 + 1 else (v1 + v2) / 2 + 1
-            if (cut > start && cut < word.length) {
-                res.add(word.substring(start, cut))
-                start = cut
-            }
+            if (cut > start && cut < word.length) { res.add(word.substring(start, cut)); start = cut }
         }
         if (start < word.length) res.add(word.substring(start))
         return res.ifEmpty { listOf(word) }
