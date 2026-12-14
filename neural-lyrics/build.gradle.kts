@@ -11,8 +11,8 @@ android {
         applicationId = "com.aidj.plugin.neurallyrics"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.0.10"
+        versionCode = 12
+        versionName = "1.0.11"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
