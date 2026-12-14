@@ -10,6 +10,9 @@ import org.json.JSONObject
 import java.io.File
 import java.nio.FloatBuffer
 import java.security.MessageDigest
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -17,6 +20,7 @@ import kotlin.math.min
 
 object StemSeparationEngine {
     private const val MAX_CACHE_BYTES = 600L * 1024L * 1024L
+    private const val IDLE_UNLOAD_MS = 60_000L
 
     data class ModelSpec(
         val id: String,
@@ -42,11 +46,31 @@ object StemSeparationEngine {
     )
 
     private val modelLock = Any()
+    private val idleScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "StemIdleUnload").apply { isDaemon = true }
+    }
+    @Volatile private var unloadFuture: ScheduledFuture<*>? = null
     @Volatile private var activeModelId: String? = null
     @Volatile private var activeSpec: ModelSpec? = null
     @Volatile private var activeSession: OrtSession? = null
     @Volatile private var activeInputName: String = "input"
     @Volatile private var cachedSpecs: Map<String, ModelSpec>? = null
+
+    fun releaseSession() = synchronized(modelLock) {
+        unloadFuture?.cancel(false)
+        unloadFuture = null
+        runCatching { activeSession?.close() }
+        activeSession = null
+        activeModelId = null
+        activeSpec = null
+    }
+
+    private fun scheduleIdleUnload() {
+        unloadFuture?.cancel(false)
+        unloadFuture = idleScheduler.schedule({
+            releaseSession()
+        }, IDLE_UNLOAD_MS, TimeUnit.MILLISECONDS)
+    }
 
     fun loadManifest(ctx: Context): Map<String, ModelSpec> {
         cachedSpecs?.let { return it }
@@ -119,6 +143,7 @@ object StemSeparationEngine {
     }
 
     private fun ensureSession(ctx: Context, requestedModel: String): Pair<ModelSpec, OrtSession> = synchronized(modelLock) {
+        unloadFuture?.cancel(false)
         val specs = loadManifest(ctx)
         val spec = specs[requestedModel] ?: specs["fast"] ?: specs.values.firstOrNull()
             ?: error("No MDX-Net models found in assets")
@@ -126,7 +151,6 @@ object StemSeparationEngine {
         if (cur != null && activeModelId == spec.id && activeSpec != null) {
             return@synchronized activeSpec!! to cur
         }
-        // Unload previous model first to keep RAM footprint low on budget phones
         runCatching { cur?.close() }
         activeSession = null
         activeModelId = null
@@ -142,12 +166,13 @@ object StemSeparationEngine {
             if (!tmp.renameTo(dst)) { tmp.copyTo(dst, overwrite = true); tmp.delete() }
         }
 
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        // 2 threads match big.LITTLE performance cores on mid-range mobile CPUs without big-core contention
+        val threads = Runtime.getRuntime().availableProcessors().coerceAtMost(2).coerceAtLeast(1)
         val env = OrtEnvironment.getEnvironment()
         val opts = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(threads)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setCPUArenaAllocator(false)
+            setCPUArenaAllocator(true)
             setMemoryPatternOptimization(true)
         }
         val sess = env.createSession(dst.absolutePath, opts)
@@ -176,7 +201,6 @@ object StemSeparationEngine {
         val t0 = System.currentTimeMillis()
         val specs = loadManifest(ctx)
         val spec = specs[modelId] ?: specs["fast"] ?: specs.values.firstOrNull() ?: error("No models")
-        val windowed = startMs >= 0L && endMs > startMs + 100L
         val keySeed = "${cacheKey.ifBlank { audioUri.toString() }}|${spec.id}|$startMs|$endMs|${if (vocalsOnly16k) "16k" else "44k"}"
         val tag = sha1Short(keySeed)
         val cDir = cacheDir(ctx)
@@ -197,60 +221,68 @@ object StemSeparationEngine {
             )
         }
 
-        onProgress(0.04f)
-        val audio = StemAudioDecoder.decodeStereo44k(ctx, audioUri, startMs, endMs)
-        val totalN = audio.frames
-        if (totalN < 4410) error("Audio too short ($totalN samples)")
+        try {
+            onProgress(0.04f)
+            val audio = StemAudioDecoder.decodeStereo44k(ctx, audioUri, startMs, endMs)
+            val totalN = audio.frames
+            if (totalN < 4410) error("Audio too short ($totalN samples)")
 
-        onProgress(0.12f)
-        val (loadedSpec, session) = ensureSession(ctx, spec.id)
-        val (primL, primR) = runMdxChunks(loadedSpec, session, audio.left, audio.right) { p ->
-            onProgress(0.14f + p * 0.78f)
-        }
+            onProgress(0.12f)
+            val (loadedSpec, session) = ensureSession(ctx, spec.id)
+            val (primL, primR) = runMdxChunks(loadedSpec, session, audio.left, audio.right) { p ->
+                onProgress(0.14f + p * 0.78f)
+            }
 
-        val comp = loadedSpec.compensate
-        val vocL = FloatArray(totalN); val vocR = FloatArray(totalN)
-        val instL = if (instFile != null) FloatArray(totalN) else null
-        val instR = if (instFile != null) FloatArray(totalN) else null
-
-        if (loadedSpec.primaryIsVocals) {
-            for (i in 0 until totalN) {
-                val vl = (primL[i] * comp).coerceIn(-1f, 1f)
-                val vr = (primR[i] * comp).coerceIn(-1f, 1f)
-                vocL[i] = vl; vocR[i] = vr
-                if (instL != null && instR != null) {
-                    instL[i] = (audio.left[i] - vl).coerceIn(-1f, 1f)
-                    instR[i] = (audio.right[i] - vr).coerceIn(-1f, 1f)
+            val comp = loadedSpec.compensate
+            if (loadedSpec.primaryIsVocals) {
+                for (i in 0 until totalN) {
+                    val vl = (primL[i] * comp).coerceIn(-1f, 1f)
+                    val vr = (primR[i] * comp).coerceIn(-1f, 1f)
+                    primL[i] = vl; primR[i] = vr
+                    if (instFile != null) {
+                        audio.left[i] = (audio.left[i] - vl).coerceIn(-1f, 1f)
+                        audio.right[i] = (audio.right[i] - vr).coerceIn(-1f, 1f)
+                    }
+                }
+                onProgress(0.94f)
+                if (vocFile != null) {
+                    if (vocalsOnly16k) StemAudioDecoder.writeWavMono16k(vocFile, primL, primR)
+                    else StemAudioDecoder.writeWavStereo16(vocFile, primL, primR)
+                }
+                if (instFile != null) {
+                    StemAudioDecoder.writeWavStereo16(instFile, audio.left, audio.right)
+                }
+            } else {
+                for (i in 0 until totalN) {
+                    val il = (primL[i] * comp).coerceIn(-1f, 1f)
+                    val ir = (primR[i] * comp).coerceIn(-1f, 1f)
+                    primL[i] = il; primR[i] = ir
+                    if (vocFile != null) {
+                        audio.left[i] = (audio.left[i] - il).coerceIn(-1f, 1f)
+                        audio.right[i] = (audio.right[i] - ir).coerceIn(-1f, 1f)
+                    }
+                }
+                onProgress(0.94f)
+                if (vocFile != null) {
+                    if (vocalsOnly16k) StemAudioDecoder.writeWavMono16k(vocFile, audio.left, audio.right)
+                    else StemAudioDecoder.writeWavStereo16(vocFile, audio.left, audio.right)
+                }
+                if (instFile != null) {
+                    StemAudioDecoder.writeWavStereo16(instFile, primL, primR)
                 }
             }
-        } else {
-            for (i in 0 until totalN) {
-                val il = (primL[i] * comp).coerceIn(-1f, 1f)
-                val ir = (primR[i] * comp).coerceIn(-1f, 1f)
-                vocL[i] = (audio.left[i] - il).coerceIn(-1f, 1f)
-                vocR[i] = (audio.right[i] - ir).coerceIn(-1f, 1f)
-                if (instL != null && instR != null) {
-                    instL[i] = il; instR[i] = ir
-                }
-            }
-        }
 
-        onProgress(0.94f)
-        if (vocFile != null) {
-            if (vocalsOnly16k) StemAudioDecoder.writeWavMono16k(vocFile, vocL, vocR)
-            else StemAudioDecoder.writeWavStereo16(vocFile, vocL, vocR)
+            trimCacheLru(ctx)
+            onProgress(1f)
+            return SeparateResult(
+                vocalsFile = vocFile, instFile = instFile, modelId = loadedSpec.id,
+                sampleRate = if (vocalsOnly16k) 16000 else StemAudioDecoder.TARGET_SR,
+                channels = if (vocalsOnly16k) 1 else 2,
+                cached = false, elapsedMs = System.currentTimeMillis() - t0
+            )
+        } finally {
+            scheduleIdleUnload()
         }
-        if (instFile != null && instL != null && instR != null) {
-            StemAudioDecoder.writeWavStereo16(instFile, instL, instR)
-        }
-        trimCacheLru(ctx)
-        onProgress(1f)
-        return SeparateResult(
-            vocalsFile = vocFile, instFile = instFile, modelId = loadedSpec.id,
-            sampleRate = if (vocalsOnly16k) 16000 else StemAudioDecoder.TARGET_SR,
-            channels = if (vocalsOnly16k) 1 else 2,
-            cached = false, elapsedMs = System.currentTimeMillis() - t0
-        )
     }
 
     private fun runMdxChunks(
@@ -266,7 +298,7 @@ object StemSeparationEngine {
         val dimT = spec.dimT
         val halfFft = nFft / 2
         val chunkLen = hop * (dimT - 1)
-        val overlap = min(chunkLen / 4, hop * 24)
+        val overlap = min(chunkLen / 8, hop * 8)
         val step = chunkLen - overlap
         val totalN = left.size
 
@@ -289,7 +321,6 @@ object StemSeparationEngine {
         val inputName = activeInputName
         val planeSize = dimF * dimT
 
-        // Count chunks for smooth progress
         val starts = ArrayList<Int>()
         var pos = 0
         while (pos < totalN) {
@@ -301,7 +332,6 @@ object StemSeparationEngine {
         val fade = FloatArray(overlap) { i -> (0.5 * (1.0 - cos(PI * (i + 1) / (overlap + 1)))).toFloat() }
 
         for ((ci, start) in starts.withIndex()) {
-            // Copy chunk into center of padL/padR with reflect padding
             val avail = min(chunkLen, totalN - start)
             padL.fill(0f); padR.fill(0f)
             System.arraycopy(left, start, padL, halfFft, avail)
@@ -320,7 +350,6 @@ object StemSeparationEngine {
                 }
             }
 
-            // STFT -> [1, 4, dimF, dimT]
             for (t in 0 until dimT) {
                 val off = t * hop
                 for (i in 0 until nFft) { re[i] = padL[off + i] * hann[i]; im[i] = 0f }
@@ -339,7 +368,6 @@ object StemSeparationEngine {
                 }
             }
 
-            // ONNX inference
             val outSpec: FloatArray = OnnxTensor.createTensor(env, FloatBuffer.wrap(specBuf), shape).use { tensor ->
                 session.run(mapOf(inputName to tensor)).use { res ->
                     val ot = res[0] as OnnxTensor
@@ -348,12 +376,10 @@ object StemSeparationEngine {
                 }
             }
 
-            // iSTFT overlap-add
             recL.fill(0f); recR.fill(0f); winNorm.fill(0f)
             val nyq = nFft / 2
             for (t in 0 until dimT) {
                 val off = t * hop
-                // Left channel
                 re.fill(0f); im.fill(0f)
                 for (f in 0 until dimF) {
                     val idx = f * dimT + t
@@ -366,7 +392,6 @@ object StemSeparationEngine {
                     recL[off + i] += re[i] * hann[i]
                     winNorm[off + i] += hannSq[i]
                 }
-                // Right channel
                 re.fill(0f); im.fill(0f)
                 for (f in 0 until dimF) {
                     val idx = f * dimT + t
@@ -380,7 +405,6 @@ object StemSeparationEngine {
                 }
             }
 
-            // Crossfade-accumulate chunk into full track buffer
             val hasLeftFade = ci > 0
             val hasRightFade = ci < starts.lastIndex
             for (i in 0 until avail) {
