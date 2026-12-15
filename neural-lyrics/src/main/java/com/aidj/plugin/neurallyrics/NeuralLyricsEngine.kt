@@ -11,6 +11,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToLong
@@ -28,19 +31,68 @@ object NeuralLyricsEngine {
 
     private data class VocalRegion(val startSec: Double, val endSec: Double, val em: Emissions)
 
+    private const val IDLE_UNLOAD_MS = 60_000L
+    private val idleScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "LyricsIdleUnload").apply { isDaemon = true }
+    }
+    @Volatile private var unloadFuture: ScheduledFuture<*>? = null
     @Volatile private var cachedCava: CavaAlignModel? = null
     @Volatile private var cachedCam: SpeakerDuetAnalyzer? = null
+    private var activeRuns = 0
+    private var pendingRelease = false
     private val modelLock = Any()
+
+    private fun releaseModelsLocked() {
+        unloadFuture?.cancel(false)
+        unloadFuture = null
+        runCatching { cachedCava?.close() }
+        runCatching { cachedCam?.close() }
+        cachedCava = null
+        cachedCam = null
+    }
+
+    fun releaseModels() = synchronized(modelLock) {
+        if (activeRuns > 0) {
+            pendingRelease = true
+            return
+        }
+        releaseModelsLocked()
+    }
+
+    private fun beginRun() = synchronized(modelLock) {
+        activeRuns++
+        unloadFuture?.cancel(false)
+        unloadFuture = null
+    }
+
+    private fun endRun() = synchronized(modelLock) {
+        activeRuns = (activeRuns - 1).coerceAtLeast(0)
+        if (activeRuns == 0) {
+            if (pendingRelease) {
+                pendingRelease = false
+                releaseModelsLocked()
+            } else {
+                unloadFuture?.cancel(false)
+                unloadFuture = idleScheduler.schedule({ releaseModels() }, IDLE_UNLOAD_MS, TimeUnit.MILLISECONDS)
+            }
+        }
+    }
 
     private fun ensureAssetFile(ctx: Context, assetRel: String, fileName: String): File {
         val dir = File(ctx.filesDir, "models").apply { mkdirs() }
         val dst = File(dir, fileName)
-        if (dst.exists() && dst.length() > 100_000L) return dst
+        val assetSize = runCatching { ctx.assets.openFd(assetRel).use { it.length } }.getOrDefault(-1L)
+        if (dst.exists() && dst.length() > 100_000L && (assetSize <= 0L || dst.length() == assetSize)) return dst
         val tmp = File(dir, "$fileName.tmp")
-        ctx.assets.open(assetRel).use { ins ->
-            FileOutputStream(tmp).use { fos -> ins.copyTo(fos, 65536) }
+        try {
+            ctx.assets.open(assetRel).use { ins ->
+                FileOutputStream(tmp).use { fos -> ins.copyTo(fos, 65536) }
+            }
+            if (!tmp.renameTo(dst)) { tmp.copyTo(dst, overwrite = true); tmp.delete() }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
         }
-        if (!tmp.renameTo(dst)) { tmp.copyTo(dst, overwrite = true); tmp.delete() }
         return dst
     }
 
@@ -65,15 +117,18 @@ object NeuralLyricsEngine {
         durationMs: Long,
         artistTag: String = "",
         isIsolatedVocal: Boolean = false,
+        checkCancel: () -> Unit = {},
         onProgress: (Float) -> Unit
     ): String {
+        beginRun()
+        try {
         val root = JSONObject(lyricsJsonRaw)
         val linesArr = root.optJSONArray("lines") ?: error("No lyrics lines")
         val rawLines = List(linesArr.length()) { linesArr.getJSONObject(it) }
         if (rawLines.isEmpty()) error("Empty lyrics")
 
         onProgress(0.05f)
-        val decoded = AudioDecoder.decodeTo16kVocalPair(ctx, audioUri, isIsolatedVocal)
+        val decoded = AudioDecoder.decodeTo16kVocalPair(ctx, audioUri, isIsolatedVocal, checkCancel)
         val audio = decoded.vocal
         val rawMid = decoded.rawMid
         if (audio.size < AudioDecoder.TARGET_SR) error("Audio too short")
@@ -139,7 +194,7 @@ object NeuralLyricsEngine {
                 val eSamp = ((rE * AudioDecoder.TARGET_SR) / 1000L).toInt().coerceIn(sSamp, audio.size)
                 if (eSamp - sSamp >= 1600) {
                     val slice = if (sSamp == 0 && eSamp == audio.size) audio else audio.copyOfRange(sSamp, eSamp)
-                    regions.add(VocalRegion(sSamp.toDouble() / AudioDecoder.TARGET_SR, eSamp.toDouble() / AudioDecoder.TARGET_SR, cava.logProbs(slice)))
+                    regions.add(VocalRegion(sSamp.toDouble() / AudioDecoder.TARGET_SR, eSamp.toDouble() / AudioDecoder.TARGET_SR, cava.logProbs(slice, checkCancel)))
                 }
                 doneMs += max(1L, rE - rS)
                 onProgress((0.18f + 0.52f * (doneMs / totalSpanMs).toFloat()).coerceIn(0.18f, 0.70f))
@@ -193,7 +248,7 @@ object NeuralLyricsEngine {
                         val reSamp = (reSec * AudioDecoder.TARGET_SR).toInt().coerceIn(rsSamp, rawMid.size)
                         if (reSamp - rsSamp >= 1600) {
                             rawMidRetries++
-                            val rawEm = cava.logProbs(rawMid.copyOfRange(rsSamp, reSamp))
+                            val rawEm = cava.logProbs(rawMid.copyOfRange(rsSamp, reSamp), checkCancel)
                             val realStartSec = rsSamp.toDouble() / AudioDecoder.TARGET_SR
                             val rsF = ((winStartSec - realStartSec) * FPS).toInt().coerceIn(0, rawEm.frames)
                             val reF = ((winEndSec - realStartSec) * FPS).toInt().coerceIn(rsF, rawEm.frames)
@@ -263,7 +318,7 @@ object NeuralLyricsEngine {
                 if (pos % 5 == 0) onProgress(0.70f + 0.14f * (pos.toFloat() / rawLines.size))
             }
         } else {
-            val fullEm = cava.logProbs(audio)
+            val fullEm = cava.logProbs(audio, checkCancel)
             if (fullEm.frames < 10) error("No CTC emissions")
             unsyncedEm = fullEm
             onProgress(0.68f)
@@ -374,7 +429,7 @@ object NeuralLyricsEngine {
         var duetApplied = false
         if (!alreadyHasDuet && alignedSpans.size >= 6 && (artistTag.isBlank() || collabRx.containsMatchIn(artistTag))) {
             val camAudio = rawMid ?: audio
-            val rightLines = getCamModel(ctx)?.detectDuetRightLines(camAudio, alignedSpans, artistTag).orEmpty()
+            val rightLines = getCamModel(ctx)?.detectDuetRightLines(camAudio, alignedSpans, artistTag, checkCancel).orEmpty()
             if (rightLines.isNotEmpty()) {
                 duetApplied = true
                 for (idx in rightLines) {
@@ -420,6 +475,9 @@ object NeuralLyricsEngine {
             put("cred", root.optString("cred", ""))
             put("lines", JSONArray().apply { finalLines.forEach { put(it) } })
         }.toString()
+        } finally {
+            endRun()
+        }
     }
 
     private val trailingBgRx = Regex("^(.+?)\\s*\\(([^()]{1,48})\\)\\s*$")

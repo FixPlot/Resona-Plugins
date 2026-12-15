@@ -25,7 +25,7 @@ object AudioDecoder {
 
     fun decodeTo16kVocalMono(ctx: Context, uri: Uri): FloatArray = decodeTo16kVocalPair(ctx, uri).vocal
 
-    fun decodeTo16kVocalPair(ctx: Context, uri: Uri, isIsolatedVocal: Boolean = false): DecodedAudio {
+    fun decodeTo16kVocalPair(ctx: Context, uri: Uri, isIsolatedVocal: Boolean = false, checkCancel: () -> Unit = {}): DecodedAudio {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -89,7 +89,9 @@ object AudioDecoder {
             var inputDone = false
             var outputDone = false
 
+            var iter = 0
             while (!outputDone && outLen < MAX_SAMPLES) {
+                if ((++iter and 15) == 0) checkCancel()
                 if (!inputDone) {
                     val inIdx = codec.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
@@ -110,7 +112,7 @@ object AudioDecoder {
                         val of = codec.outputFormat
                         val newSr = if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) of.getInteger(MediaFormat.KEY_SAMPLE_RATE) else srcSr
                         ch = if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) of.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else ch
-                        if (ch >= 2 && side == null) side = FloatArray(mid.size)
+                        if (!isIsolatedVocal && ch >= 2 && side == null) side = FloatArray(mid.size)
                         isFloatPcm = of.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
                             of.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
                         if (newSr != srcSr) {

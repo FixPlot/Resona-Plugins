@@ -1,6 +1,7 @@
 package com.aidj.plugin.stems
 
 import android.content.Context
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -15,6 +16,7 @@ import kotlin.math.roundToInt
 
 object StemAudioDecoder {
     const val TARGET_SR = 44100
+    private const val MAX_FRAMES = TARGET_SR * 720 // 12 min safety cap
 
     data class StereoAudio(val left: FloatArray, val right: FloatArray, val sampleRate: Int = TARGET_SR) {
         val frames: Int get() = left.size
@@ -24,7 +26,8 @@ object StemAudioDecoder {
         ctx: Context,
         uri: Uri,
         startMs: Long = -1L,
-        endMs: Long = -1L
+        endMs: Long = -1L,
+        checkCancel: () -> Unit = {}
     ): StereoAudio {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
@@ -49,22 +52,33 @@ object StemAudioDecoder {
                 extractor.seekTo(max(0L, startMs - 600L) * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             }
 
-            var srcSr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            var channels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+            var srcSr = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else TARGET_SR
+            var channels = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1) else 2
+            var isFloatPcm = fmt.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
+                fmt.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
+            val durUs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) fmt.getLong(MediaFormat.KEY_DURATION) else 0L
+
             val mime = fmt.getString(MediaFormat.KEY_MIME)!!
             val c = MediaCodec.createDecoderByType(mime)
             codec = c
             c.configure(fmt, null, null, 0)
             c.start()
 
-            val estSecs = if (windowed) ((endMs - startMs) / 1000.0 + 2.0) else 240.0
-            val initCap = max(44100, (estSecs * TARGET_SR).toInt().coerceAtMost(TARGET_SR * 600))
+            val estSecs = when {
+                windowed -> ((endMs - startMs) / 1000.0 + 1.5)
+                durUs > 0L -> (durUs / 1_000_000.0 + 1.0)
+                else -> 210.0
+            }
+            val initCap = (estSecs * TARGET_SR).toInt().coerceIn(44100, MAX_FRAMES)
             var outL = FloatArray(initCap)
             var outR = FloatArray(initCap)
             var outLen = 0
+            var chunkL = FloatArray(0)
+            var chunkR = FloatArray(0)
 
             val info = MediaCodec.BufferInfo()
             var inputDone = false
+            var pendingEos = false
             var outputDone = false
             var srcPos = 0.0
             var step = srcSr.toDouble() / TARGET_SR
@@ -73,24 +87,27 @@ object StemAudioDecoder {
 
             val wantStartUs = if (windowed) startMs * 1000L else 0L
             val wantEndUs = if (windowed) endMs * 1000L else Long.MAX_VALUE
+            var iter = 0
 
-            while (!outputDone) {
+            while (!outputDone && outLen < MAX_FRAMES) {
+                if ((++iter and 15) == 0) checkCancel()
                 if (!inputDone) {
                     val inIdx = c.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
-                        val buf = c.getInputBuffer(inIdx)!!
-                        val sz = extractor.readSampleData(buf, 0)
-                        if (sz < 0) {
+                        if (pendingEos) {
                             c.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            val pts = extractor.sampleTime
-                            c.queueInputBuffer(inIdx, 0, sz, pts, 0)
-                            extractor.advance()
-                            if (windowed && pts > wantEndUs + 600_000L) {
+                            val buf = c.getInputBuffer(inIdx)!!
+                            val sz = extractor.readSampleData(buf, 0)
+                            if (sz < 0) {
+                                c.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 inputDone = true
-                                val eosIdx = c.dequeueInputBuffer(10_000L)
-                                if (eosIdx >= 0) c.queueInputBuffer(eosIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            } else {
+                                val pts = extractor.sampleTime
+                                c.queueInputBuffer(inIdx, 0, sz, pts.coerceAtLeast(0L), 0)
+                                extractor.advance()
+                                if (windowed && pts > wantEndUs + 600_000L) pendingEos = true
                             }
                         }
                     }
@@ -100,20 +117,24 @@ object StemAudioDecoder {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val of = c.outputFormat
                         if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            srcSr = of.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            srcSr = of.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
                             step = srcSr.toDouble() / TARGET_SR
                         }
                         if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
                         }
+                        isFloatPcm = of.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
+                            of.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
                     }
                     outIdx >= 0 -> {
                         val buf = c.getOutputBuffer(outIdx)
                         if (buf != null && info.size > 0) {
-                            buf.position(info.offset)
-                            buf.limit(info.offset + info.size)
-                            val sb = buf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                            val nFrames = sb.remaining() / channels
+                            val bb = buf.duplicate().apply {
+                                position(info.offset); limit(info.offset + info.size)
+                                order(ByteOrder.LITTLE_ENDIAN)
+                            }
+                            val bps = if (isFloatPcm) 4 else 2
+                            val nFrames = info.size / (bps * channels)
                             val frameUs = 1_000_000.0 / srcSr
                             val ptsUs = info.presentationTimeUs
                             val endChunkUs = ptsUs + (nFrames * frameUs).toLong()
@@ -127,32 +148,36 @@ object StemAudioDecoder {
                                 } else nFrames
                                 val count = fEnd - fStart
                                 if (count > 0) {
+                                    val sb = if (!isFloatPcm) bb.asShortBuffer() else null
+                                    val fb = if (isFloatPcm) bb.asFloatBuffer() else null
                                     if (srcSr == TARGET_SR) {
-                                        if (outLen + count > outL.size) {
-                                            val nc = max(outL.size * 2, outLen + count + 65536)
+                                        val take = min(count, MAX_FRAMES - outLen)
+                                        if (outLen + take > outL.size) {
+                                            val nc = min(MAX_FRAMES, max(outL.size + outL.size / 3, outLen + take + 65536))
                                             outL = outL.copyOf(nc); outR = outR.copyOf(nc)
                                         }
-                                        for (f in fStart until fEnd) {
-                                            val b = f * channels
-                                            val l = sb.get(b) / 32768f
-                                            val r = if (channels >= 2) sb.get(b + 1) / 32768f else l
+                                        for (i in 0 until take) {
+                                            val b = (fStart + i) * channels
+                                            val l = if (fb != null) fb.get(b) else sb!!.get(b) / 32768f
+                                            val r = if (channels >= 2) (if (fb != null) fb.get(b + 1) else sb!!.get(b + 1) / 32768f) else l
                                             outL[outLen] = l; outR[outLen] = r; outLen++
                                         }
                                     } else {
-                                        val chunkL = FloatArray(count)
-                                        val chunkR = FloatArray(count)
+                                        if (chunkL.size < count) {
+                                            chunkL = FloatArray(count); chunkR = FloatArray(count)
+                                        }
                                         for (i in 0 until count) {
                                             val b = (fStart + i) * channels
-                                            val l = sb.get(b) / 32768f
-                                            val r = if (channels >= 2) sb.get(b + 1) / 32768f else l
+                                            val l = if (fb != null) fb.get(b) else sb!!.get(b) / 32768f
+                                            val r = if (channels >= 2) (if (fb != null) fb.get(b + 1) else sb!!.get(b + 1) / 32768f) else l
                                             chunkL[i] = l; chunkR[i] = r
                                         }
                                         val maxAdd = (count / step).toInt() + 8
-                                        if (outLen + maxAdd > outL.size) {
-                                            val nc = max(outL.size * 2, outLen + maxAdd + 65536)
+                                        if (outLen + maxAdd > outL.size && outL.size < MAX_FRAMES) {
+                                            val nc = min(MAX_FRAMES, max(outL.size + outL.size / 3, outLen + maxAdd + 65536))
                                             outL = outL.copyOf(nc); outR = outR.copyOf(nc)
                                         }
-                                        while (srcPos < count - 1) {
+                                        while (srcPos < count - 1 && outLen < MAX_FRAMES) {
                                             val idx = srcPos.toInt()
                                             val frac = (srcPos - idx).toFloat()
                                             val l0 = if (idx < 0 && hasPrev) prevL else chunkL[max(0, idx)]
@@ -192,22 +217,27 @@ object StemAudioDecoder {
         val n = min(left.size, right.size)
         val dataBytes = n * 4
         val tmp = File(file.parentFile, file.name + ".tmp")
-        BufferedOutputStream(FileOutputStream(tmp), 65536).use { out ->
-            writeWavHeader(out, sampleRate, channels = 2, dataBytes = dataBytes)
-            val buf = ByteArray(16384)
-            var bi = 0
-            for (i in 0 until n) {
-                val sl = (left[i].coerceIn(-1f, 1f) * 32767f).roundToInt()
-                val sr = (right[i].coerceIn(-1f, 1f) * 32767f).roundToInt()
-                buf[bi++] = (sl and 0xFF).toByte()
-                buf[bi++] = ((sl shr 8) and 0xFF).toByte()
-                buf[bi++] = (sr and 0xFF).toByte()
-                buf[bi++] = ((sr shr 8) and 0xFF).toByte()
-                if (bi == buf.size) { out.write(buf); bi = 0 }
+        try {
+            BufferedOutputStream(FileOutputStream(tmp), 65536).use { out ->
+                writeWavHeader(out, sampleRate, channels = 2, dataBytes = dataBytes)
+                val buf = ByteArray(16384)
+                var bi = 0
+                for (i in 0 until n) {
+                    val sl = (left[i].coerceIn(-1f, 1f) * 32767f).roundToInt()
+                    val sr = (right[i].coerceIn(-1f, 1f) * 32767f).roundToInt()
+                    buf[bi++] = (sl and 0xFF).toByte()
+                    buf[bi++] = ((sl shr 8) and 0xFF).toByte()
+                    buf[bi++] = (sr and 0xFF).toByte()
+                    buf[bi++] = ((sr shr 8) and 0xFF).toByte()
+                    if (bi == buf.size) { out.write(buf); bi = 0 }
+                }
+                if (bi > 0) out.write(buf, 0, bi)
             }
-            if (bi > 0) out.write(buf, 0, bi)
+            if (!tmp.renameTo(file)) { tmp.copyTo(file, overwrite = true); tmp.delete() }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
         }
-        if (!tmp.renameTo(file)) { tmp.copyTo(file, overwrite = true); tmp.delete() }
     }
 
     fun writeWavMono16k(file: File, left: FloatArray, right: FloatArray, srcSr: Int = TARGET_SR) {
@@ -216,26 +246,31 @@ object StemAudioDecoder {
         val step = srcSr.toDouble() / dstSr
         val nDst = max(1, (nSrc / step).toInt())
         val tmp = File(file.parentFile, file.name + ".tmp")
-        BufferedOutputStream(FileOutputStream(tmp), 32768).use { out ->
-            writeWavHeader(out, dstSr, channels = 1, dataBytes = nDst * 2)
-            val buf = ByteArray(16384)
-            var bi = 0
-            var pos = 0.0
-            for (i in 0 until nDst) {
-                val idx = pos.toInt().coerceIn(0, nSrc - 1)
-                val next = min(nSrc - 1, idx + 1)
-                val frac = (pos - idx).toFloat()
-                val m0 = 0.5f * (left[idx] + right[idx])
-                val m1 = 0.5f * (left[next] + right[next])
-                val s = ((m0 + (m1 - m0) * frac).coerceIn(-1f, 1f) * 32767f).roundToInt()
-                buf[bi++] = (s and 0xFF).toByte()
-                buf[bi++] = ((s shr 8) and 0xFF).toByte()
-                if (bi == buf.size) { out.write(buf); bi = 0 }
-                pos += step
+        try {
+            BufferedOutputStream(FileOutputStream(tmp), 32768).use { out ->
+                writeWavHeader(out, dstSr, channels = 1, dataBytes = nDst * 2)
+                val buf = ByteArray(16384)
+                var bi = 0
+                var pos = 0.0
+                for (i in 0 until nDst) {
+                    val idx = pos.toInt().coerceIn(0, nSrc - 1)
+                    val next = min(nSrc - 1, idx + 1)
+                    val frac = (pos - idx).toFloat()
+                    val m0 = 0.5f * (left[idx] + right[idx])
+                    val m1 = 0.5f * (left[next] + right[next])
+                    val s = ((m0 + (m1 - m0) * frac).coerceIn(-1f, 1f) * 32767f).roundToInt()
+                    buf[bi++] = (s and 0xFF).toByte()
+                    buf[bi++] = ((s shr 8) and 0xFF).toByte()
+                    if (bi == buf.size) { out.write(buf); bi = 0 }
+                    pos += step
+                }
+                if (bi > 0) out.write(buf, 0, bi)
             }
-            if (bi > 0) out.write(buf, 0, bi)
+            if (!tmp.renameTo(file)) { tmp.copyTo(file, overwrite = true); tmp.delete() }
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
         }
-        if (!tmp.renameTo(file)) { tmp.copyTo(file, overwrite = true); tmp.delete() }
     }
 
     private fun writeWavHeader(out: BufferedOutputStream, sampleRate: Int, channels: Int, dataBytes: Int) {

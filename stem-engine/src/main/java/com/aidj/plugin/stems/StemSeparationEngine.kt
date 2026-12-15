@@ -55,8 +55,10 @@ object StemSeparationEngine {
     @Volatile private var activeSession: OrtSession? = null
     @Volatile private var activeInputName: String = "input"
     @Volatile private var cachedSpecs: Map<String, ModelSpec>? = null
+    private var activeRuns = 0
+    private var pendingRelease = false
 
-    fun releaseSession() = synchronized(modelLock) {
+    private fun releaseSessionLocked() {
         unloadFuture?.cancel(false)
         unloadFuture = null
         runCatching { activeSession?.close() }
@@ -65,11 +67,31 @@ object StemSeparationEngine {
         activeSpec = null
     }
 
-    private fun scheduleIdleUnload() {
+    fun releaseSession() = synchronized(modelLock) {
+        if (activeRuns > 0) {
+            pendingRelease = true
+            return
+        }
+        releaseSessionLocked()
+    }
+
+    private fun beginRun() = synchronized(modelLock) {
+        activeRuns++
         unloadFuture?.cancel(false)
-        unloadFuture = idleScheduler.schedule({
-            releaseSession()
-        }, IDLE_UNLOAD_MS, TimeUnit.MILLISECONDS)
+        unloadFuture = null
+    }
+
+    private fun endRun() = synchronized(modelLock) {
+        activeRuns = (activeRuns - 1).coerceAtLeast(0)
+        if (activeRuns == 0) {
+            if (pendingRelease) {
+                pendingRelease = false
+                releaseSessionLocked()
+            } else {
+                unloadFuture?.cancel(false)
+                unloadFuture = idleScheduler.schedule({ releaseSession() }, IDLE_UNLOAD_MS, TimeUnit.MILLISECONDS)
+            }
+        }
     }
 
     fun loadManifest(ctx: Context): Map<String, ModelSpec> {
@@ -132,7 +154,10 @@ object StemSeparationEngine {
     }
 
     private fun trimCacheLru(ctx: Context) {
-        val files = cacheDir(ctx).listFiles { f -> f.isFile && f.name.endsWith(".wav") } ?: return
+        val dir = cacheDir(ctx)
+        val now = System.currentTimeMillis()
+        dir.listFiles { f -> f.isFile && f.name.endsWith(".tmp") && now - f.lastModified() > 600_000L }?.forEach { it.delete() }
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".wav") } ?: return
         var total = files.sumOf { it.length() }
         if (total <= MAX_CACHE_BYTES) return
         for (f in files.sortedBy { it.lastModified() }) {
@@ -160,22 +185,28 @@ object StemSeparationEngine {
         val assetSize = runCatching { ctx.assets.openFd("models/${spec.assetFile}").use { it.length } }.getOrDefault(-1L)
         if (!dst.exists() || (assetSize > 0L && dst.length() != assetSize) || dst.length() < 1_000_000L) {
             val tmp = File(dir, "${spec.assetFile}.tmp")
-            ctx.assets.open("models/${spec.assetFile}").use { inp ->
-                tmp.outputStream().use { out -> inp.copyTo(out, 65536) }
+            try {
+                ctx.assets.open("models/${spec.assetFile}").use { inp ->
+                    tmp.outputStream().use { out -> inp.copyTo(out, 65536) }
+                }
+                if (!tmp.renameTo(dst)) { tmp.copyTo(dst, overwrite = true); tmp.delete() }
+            } catch (t: Throwable) {
+                tmp.delete()
+                throw t
             }
-            if (!tmp.renameTo(dst)) { tmp.copyTo(dst, overwrite = true); tmp.delete() }
         }
 
         // 2 threads match big.LITTLE performance cores on mid-range mobile CPUs without big-core contention
         val threads = Runtime.getRuntime().availableProcessors().coerceAtMost(2).coerceAtLeast(1)
         val env = OrtEnvironment.getEnvironment()
-        val opts = OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(threads)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setCPUArenaAllocator(true)
-            setMemoryPatternOptimization(true)
+        val sess = OrtSession.SessionOptions().use { opts ->
+            opts.setIntraOpNumThreads(threads)
+            opts.setInterOpNumThreads(1)
+            opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            opts.setCPUArenaAllocator(true)
+            opts.setMemoryPatternOptimization(true)
+            env.createSession(dst.absolutePath, opts)
         }
-        val sess = env.createSession(dst.absolutePath, opts)
         activeInputName = sess.inputNames.first()
         activeSession = sess
         activeModelId = spec.id
@@ -196,6 +227,7 @@ object StemSeparationEngine {
         wantInst: Boolean = true,
         vocalsOnly16k: Boolean = false,
         cacheKey: String = "",
+        checkCancel: () -> Unit = {},
         onProgress: (Float) -> Unit
     ): SeparateResult {
         val t0 = System.currentTimeMillis()
@@ -221,15 +253,18 @@ object StemSeparationEngine {
             )
         }
 
+        beginRun()
         try {
+            checkCancel()
             onProgress(0.04f)
-            val audio = StemAudioDecoder.decodeStereo44k(ctx, audioUri, startMs, endMs)
+            val audio = StemAudioDecoder.decodeStereo44k(ctx, audioUri, startMs, endMs, checkCancel)
             val totalN = audio.frames
             if (totalN < 4410) error("Audio too short ($totalN samples)")
 
+            checkCancel()
             onProgress(0.12f)
             val (loadedSpec, session) = ensureSession(ctx, spec.id)
-            val (primL, primR) = runMdxChunks(loadedSpec, session, audio.left, audio.right) { p ->
+            val (primL, primR) = runMdxChunks(loadedSpec, session, audio.left, audio.right, checkCancel) { p ->
                 onProgress(0.14f + p * 0.78f)
             }
 
@@ -281,7 +316,7 @@ object StemSeparationEngine {
                 cached = false, elapsedMs = System.currentTimeMillis() - t0
             )
         } finally {
-            scheduleIdleUnload()
+            endRun()
         }
     }
 
@@ -290,6 +325,7 @@ object StemSeparationEngine {
         session: OrtSession,
         left: FloatArray,
         right: FloatArray,
+        checkCancel: () -> Unit,
         onProgress: (Float) -> Unit
     ): Pair<FloatArray, FloatArray> {
         val nFft = spec.nFft
@@ -308,7 +344,6 @@ object StemSeparationEngine {
 
         val outL = FloatArray(totalN)
         val outR = FloatArray(totalN)
-        val outW = FloatArray(totalN)
 
         val padLen = chunkLen + nFft
         val padL = FloatArray(padLen); val padR = FloatArray(padLen)
@@ -332,6 +367,7 @@ object StemSeparationEngine {
         val fade = FloatArray(overlap) { i -> (0.5 * (1.0 - cos(PI * (i + 1) / (overlap + 1)))).toFloat() }
 
         for ((ci, start) in starts.withIndex()) {
+            checkCancel()
             val avail = min(chunkLen, totalN - start)
             padL.fill(0f); padR.fill(0f)
             System.arraycopy(left, start, padL, halfFft, avail)
@@ -368,11 +404,11 @@ object StemSeparationEngine {
                 }
             }
 
-            val outSpec: FloatArray = OnnxTensor.createTensor(env, FloatBuffer.wrap(specBuf), shape).use { tensor ->
+            OnnxTensor.createTensor(env, FloatBuffer.wrap(specBuf), shape).use { tensor ->
                 session.run(mapOf(inputName to tensor)).use { res ->
                     val ot = res[0] as OnnxTensor
                     val fb = ot.floatBuffer
-                    FloatArray(fb.remaining()).also { fb.get(it) }
+                    fb.get(specBuf, 0, min(specBuf.size, fb.remaining()))
                 }
             }
 
@@ -383,7 +419,7 @@ object StemSeparationEngine {
                 re.fill(0f); im.fill(0f)
                 for (f in 0 until dimF) {
                     val idx = f * dimT + t
-                    val rv = outSpec[idx]; val iv = outSpec[planeSize + idx]
+                    val rv = specBuf[idx]; val iv = specBuf[planeSize + idx]
                     re[f] = rv; im[f] = iv
                     if (f in 1 until nyq) { re[nFft - f] = rv; im[nFft - f] = -iv }
                 }
@@ -395,7 +431,7 @@ object StemSeparationEngine {
                 re.fill(0f); im.fill(0f)
                 for (f in 0 until dimF) {
                     val idx = f * dimT + t
-                    val rv = outSpec[2 * planeSize + idx]; val iv = outSpec[3 * planeSize + idx]
+                    val rv = specBuf[2 * planeSize + idx]; val iv = specBuf[3 * planeSize + idx]
                     re[f] = rv; im[f] = iv
                     if (f in 1 until nyq) { re[nFft - f] = rv; im[nFft - f] = -iv }
                 }
@@ -416,14 +452,8 @@ object StemSeparationEngine {
                 val dst = start + i
                 outL[dst] += recL[halfFft + i] * invW * w
                 outR[dst] += recR[halfFft + i] * invW * w
-                outW[dst] += w
             }
             onProgress((ci + 1).toFloat() / starts.size)
-        }
-
-        for (i in 0 until totalN) {
-            val w = outW[i]
-            if (w > 1e-6f) { outL[i] /= w; outR[i] /= w }
         }
         return outL to outR
     }

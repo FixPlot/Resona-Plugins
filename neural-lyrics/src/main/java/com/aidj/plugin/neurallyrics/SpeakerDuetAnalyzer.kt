@@ -16,15 +16,14 @@ import kotlin.math.sqrt
 
 class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
-    private val session: OrtSession = env.createSession(
-        modelPath,
-        OrtSession.SessionOptions().apply {
-            setIntraOpNumThreads(threads)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            setCPUArenaAllocator(true)
-            setMemoryPatternOptimization(true)
-        }
-    )
+    private val session: OrtSession = OrtSession.SessionOptions().use { opts ->
+        opts.setIntraOpNumThreads(threads)
+        opts.setInterOpNumThreads(1)
+        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        opts.setCPUArenaAllocator(true)
+        opts.setMemoryPatternOptimization(true)
+        env.createSession(modelPath, opts)
+    }
     private val inputName: String = session.inputNames.first()
 
     companion object {
@@ -152,11 +151,9 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
         val shape = longArrayOf(1L, frames.toLong(), N_MELS.toLong())
         val raw = OnnxTensor.createTensor(env, FloatBuffer.wrap(fb), shape).use { t ->
             session.run(mapOf(inputName to t)).use { r ->
-                when (val v = r[0].value) {
-                    is Array<*> -> (v[0] as? FloatArray)?.copyOf()
-                    is FloatArray -> v.copyOf()
-                    else -> null
-                }
+                val ot = r[0] as? OnnxTensor ?: return@use null
+                val outBuf = ot.floatBuffer
+                if (outBuf.remaining() <= 0) null else FloatArray(outBuf.remaining()).also { outBuf.get(it) }
             }
         } ?: return null
         var norm = 0.0
@@ -169,7 +166,8 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
     fun detectDuetRightLines(
         audio: FloatArray,
         lineSpans: List<Pair<Int, Pair<Long, Long>>>,
-        artistTag: String = ""
+        artistTag: String = "",
+        checkCancel: () -> Unit = {}
     ): Set<Int> {
         val valid = lineSpans.filter { it.second.second - it.second.first >= 750L }
         if (valid.size < 6) return emptySet()
@@ -193,6 +191,7 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
         }
         val embMap = LinkedHashMap<Int, FloatArray>(valid.size)
         for (vi in probeIdx) {
+            checkCancel()
             val (lineIdx, span) = valid[vi]
             runCatching { extractEmbedding(audio, span.first, span.second) }.getOrNull()?.let { embMap[lineIdx] = it }
         }
@@ -213,12 +212,14 @@ class SpeakerDuetAnalyzer(modelPath: String, threads: Int = 3) : AutoCloseable {
         val maxEmbeds = 26
         if (valid.size <= maxEmbeds) {
             for ((lineIdx, span) in valid) {
+                checkCancel()
                 if (lineIdx !in embMap) {
                     runCatching { extractEmbedding(audio, span.first, span.second) }.getOrNull()?.let { embMap[lineIdx] = it }
                 }
             }
         } else {
             for (k in 0 until maxEmbeds) {
+                checkCancel()
                 val (lineIdx, span) = valid[(k * (valid.size - 1)) / (maxEmbeds - 1)]
                 if (lineIdx !in embMap) {
                     runCatching { extractEmbedding(audio, span.first, span.second) }.getOrNull()?.let { embMap[lineIdx] = it }
