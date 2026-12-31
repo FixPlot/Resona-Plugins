@@ -68,11 +68,11 @@ object RadioWaveCurator {
         // 4. YouTube Music Automix Wave (RDAMVM) -> returns studio Art Tracks with exact videoIds
         for ((sArt, sTit) in seedList.take(2)) {
             raw.addAll(fetchYtMusicAutomix(http, sArt, sTit))
-            if (raw.size >= 30) break
+            if (raw.size >= 12) break
         }
 
         // 5. Deezer Artist Radio + shuffled related artists
-        if (raw.size < 20) {
+        if (raw.size < 8) {
             for ((sArt, _) in seedList.take(2)) {
                 raw.addAll(fetchDeezerWave(http, sArt))
                 if (raw.size >= 36) break

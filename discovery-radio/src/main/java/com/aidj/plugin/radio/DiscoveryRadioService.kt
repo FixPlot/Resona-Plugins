@@ -10,10 +10,10 @@ import android.os.Message
 import android.os.Messenger
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
+import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
 
 class DiscoveryRadioService : Service() {
     companion object {
@@ -29,7 +29,7 @@ class DiscoveryRadioService : Service() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val waveMutex = Mutex()
+    private val queueLock = Any()
     private val candidateQueue = ArrayDeque<RadioCandidate>()
     @Volatile private var lastWaveSeedKey = ""
     @Volatile private var preloadedSeedKey = ""
@@ -53,6 +53,7 @@ class DiscoveryRadioService : Service() {
                     MSG_RADIO_NEXT_TRACK -> {
                         preloadJob?.cancel()
                         activeNextJob?.cancel()
+                        RadioMediaResolver.cancelActiveDownload()
                         activeNextJob = launchGuarded(reply) { handleNextTrack(data, reply) }
                     }
                     MSG_RADIO_FEEDBACK -> launchGuarded(reply) { handleFeedback(data, reply) }
@@ -79,6 +80,7 @@ class DiscoveryRadioService : Service() {
     override fun onDestroy() {
         activeNextJob?.cancel()
         preloadJob?.cancel()
+        RadioMediaResolver.cancelActiveDownload()
         scope.cancel()
         super.onDestroy()
     }
@@ -103,14 +105,15 @@ class DiscoveryRadioService : Service() {
     private fun handlePing(reply: Messenger) {
         val (likes, _) = RadioPluginStore.counts()
         val (_, files) = RadioMediaResolver.cacheStats(this)
+        val ver = RadioMediaResolver.ytDlpVersion(this)
         sendMsg(reply, MSG_RESULT, Bundle().apply {
             putBoolean("ok", true)
-            putString("info", "Discovery Radio v1.1.2 (yt-dlp ${RadioMediaResolver.ytDlpVersion(this@DiscoveryRadioService)}) · likes=$likes · cached=$files")
+            putString("info", "Discovery Radio v1.1.3 (yt-dlp $ver) · likes=$likes · cached=$files")
         })
     }
 
     private suspend fun handleResolveAudio(b: Bundle, reply: Messenger) {
-        val hit = withTimeoutOrNull(22_000L) {
+        val hit = withTimeoutOrNull(25_000L) {
             RadioMediaResolver.resolveFirstStream(
                 ctx = this@DiscoveryRadioService,
                 artist = b.getString("artist").orEmpty(),
@@ -149,72 +152,86 @@ class DiscoveryRadioService : Service() {
             }
         }
 
-        val diag = java.util.Collections.synchronizedList(ArrayList<String>(8))
+        val diag = Collections.synchronizedList(ArrayList<String>(8))
+        val stage = AtomicReference("start")
         val waveSeedKey = "${seedArtist.trim()}::${seedTitle.trim()}::${moodPrompt.trim()}::$quality".lowercase(Locale.ROOT)
         val resultDeferred = CompletableDeferred<PreparedRadioTrack?>()
+
         val workerJob = scope.launch {
             val res = runCatching {
-            waveMutex.withLock {
-                if (clearQueue) {
-                    preloadedNext = null; candidateQueue.clear(); lastWaveSeedKey = ""
+                val hitPreloaded = synchronized(queueLock) {
+                    if (clearQueue) {
+                        preloadedNext = null; candidateQueue.clear(); lastWaveSeedKey = ""
+                    }
+                    val ready = preloadedNext
+                    if (ready != null && preloadedSeedKey == waveSeedKey && ready.audioFile.exists() && ready.audioFile.length() > 64_000L) {
+                        val rk = RadioPluginStore.normKey(ready.artist, ready.title)
+                        preloadedNext = null
+                        if (rk !in excludeKeys && !RadioPluginStore.isBlockedKey(rk)) ready else null
+                    } else {
+                        preloadedNext = null; null
+                    }
                 }
-                val ready = preloadedNext
-                if (ready != null && preloadedSeedKey == waveSeedKey && ready.audioFile.exists() && ready.audioFile.length() > 96_000L) {
-                    val rk = RadioPluginStore.normKey(ready.artist, ready.title)
-                    preloadedNext = null
-                    if (rk !in excludeKeys && !RadioPluginStore.isBlockedKey(rk)) return@withLock ready
-                } else if (ready != null) {
-                    preloadedNext = null
-                }
+                if (hitPreloaded != null) return@runCatching hitPreloaded
 
-                if (candidateQueue.size < 3 || (waveSeedKey != lastWaveSeedKey && candidateQueue.size < 6)) {
+                val needWave = synchronized(queueLock) {
+                    candidateQueue.size < 3 || (waveSeedKey != lastWaveSeedKey && candidateQueue.size < 6)
+                }
+                if (needWave) {
+                    stage.set("wave")
                     sendProgress(reply, if (isEn) "Tuning wave..." else "Подбираю волну...")
-                    val fresh = withTimeoutOrNull(14_000L) {
-                        RadioWaveCurator.buildWave(
-                            http = RadioMediaResolver.metaHttp,
-                            seedArtist = seedArtist, seedTitle = seedTitle, seedGenre = seedGenre,
-                            moodPrompt = moodPrompt, extraSeedsJson = extraSeedsJson,
-                            aiCandidatesJson = aiCandsJson, excludeKeys = excludeKeys
-                        )
-                    }.orEmpty()
+                    val fresh = RadioWaveCurator.buildWave(
+                        http = RadioMediaResolver.metaHttp,
+                        seedArtist = seedArtist, seedTitle = seedTitle, seedGenre = seedGenre,
+                        moodPrompt = moodPrompt, extraSeedsJson = extraSeedsJson,
+                        aiCandidatesJson = aiCandsJson, excludeKeys = excludeKeys
+                    )
                     if (fresh.isEmpty()) diag.add("wave=0")
-                    lastWaveSeedKey = waveSeedKey
-                    val queuedKeys = candidateQueue.mapTo(HashSet()) { RadioPluginStore.normKey(it.artist, it.title) }
-                    fresh.forEach { c ->
-                        val k = RadioPluginStore.normKey(c.artist, c.title)
-                        if (k.isNotEmpty() && queuedKeys.add(k)) candidateQueue.addLast(c)
+                    synchronized(queueLock) {
+                        lastWaveSeedKey = waveSeedKey
+                        val queuedKeys = candidateQueue.mapTo(HashSet()) { RadioPluginStore.normKey(it.artist, it.title) }
+                        fresh.forEach { c ->
+                            val k = RadioPluginStore.normKey(c.artist, c.title)
+                            if (k.isNotEmpty() && queuedKeys.add(k)) candidateQueue.addLast(c)
+                        }
                     }
                 }
 
                 var built: PreparedRadioTrack? = null
                 var tries = 0
-                while (tries < 3 && built == null && candidateQueue.isNotEmpty()) {
+                while (tries < 3 && built == null) {
                     currentCoroutineContext().ensureActive()
-                    val cand = candidateQueue.removeFirst()
+                    val cand = synchronized(queueLock) {
+                        if (candidateQueue.isEmpty()) null else candidateQueue.removeFirst()
+                    } ?: break
                     val k = RadioPluginStore.normKey(cand.artist, cand.title)
                     if (k.isEmpty() || k in excludeKeys || RadioPluginStore.isBlockedKey(k)) continue
                     tries++
+                    stage.set("prep:${cand.artist.take(12)}")
                     sendProgress(reply, (if (isEn) "Loading: " else "Загружаю: ") + "${cand.artist} — ${cand.title}")
-                    built = withTimeoutOrNull(28_000L) {
-                        runCatching { RadioMediaResolver.prepareTrack(this@DiscoveryRadioService, cand, quality, diag) }
-                            .onFailure { diag.add(it.javaClass.simpleName.take(18)) }
-                            .getOrNull()
+                    built = RadioMediaResolver.prepareTrack(this@DiscoveryRadioService, cand, quality, diag) { st ->
+                        stage.set(st)
                     }
-                    if (built == null) diag.add("t$tries:timeout")
                 }
                 built
-            }
-            }.onFailure { diag.add("err:${it.javaClass.simpleName.take(16)}") }.getOrNull()
+            }.onFailure {
+                if (it !is CancellationException) diag.add("err:${it.javaClass.simpleName.take(16)}")
+            }.getOrNull()
             resultDeferred.complete(res)
         }
-        val prepared = withTimeoutOrNull(35_000L) { resultDeferred.await() }
-        if (prepared == null && workerJob.isActive) {
-            diag.add("watchdog-35s")
-            workerJob.cancel()
+
+        val prepared = try {
+            withTimeoutOrNull(45_000L) { resultDeferred.await() }
+        } finally {
+            if (workerJob.isActive) {
+                workerJob.cancel()
+                RadioMediaResolver.cancelActiveDownload()
+            }
         }
 
         if (prepared == null) {
-            val detail = diag.distinct().takeLast(3).joinToString(", ").ifBlank { "timeout" }
+            val stNow = stage.get()
+            val detail = diag.distinct().takeLast(3).joinToString(", ").ifBlank { "watchdog-45s@$stNow" }
             val msg = if (isEn) "Couldn't load track ($detail)" else "Не удалось загрузить трек ($detail)"
             sendErr(reply, msg)
             return
@@ -246,25 +263,26 @@ class DiscoveryRadioService : Service() {
     private fun scheduleBackgroundPreload(seedKey: String, quality: String, excludeKeys: Set<String>) {
         if (preloadJob?.isActive == true || preloadedNext != null) return
         preloadJob = scope.launch {
-            delay(2_200L)
-            withTimeoutOrNull(32_000L) {
-                waveMutex.withLock {
-                    if (preloadedNext != null || candidateQueue.isEmpty()) return@withLock
-                    val nextCand = candidateQueue.firstOrNull { c ->
-                        val k = RadioPluginStore.normKey(c.artist, c.title)
-                        k.isNotEmpty() && k !in excludeKeys && !RadioPluginStore.isBlockedKey(k)
-                    } ?: return@withLock
-                    candidateQueue.remove(nextCand)
-                    val ready = runCatching {
-                        RadioMediaResolver.prepareTrack(this@DiscoveryRadioService, nextCand, quality, ArrayList())
-                    }.getOrNull()
-                    if (ready != null) { preloadedSeedKey = seedKey; preloadedNext = ready }
+            delay(2_500L)
+            val nextCand = synchronized(queueLock) {
+                if (preloadedNext != null || candidateQueue.isEmpty()) return@synchronized null
+                val found = candidateQueue.firstOrNull { c ->
+                    val k = RadioPluginStore.normKey(c.artist, c.title)
+                    k.isNotEmpty() && k !in excludeKeys && !RadioPluginStore.isBlockedKey(k)
                 }
+                if (found != null) candidateQueue.remove(found)
+                found
+            } ?: return@launch
+            val ready = withTimeoutOrNull(35_000L) {
+                runCatching { RadioMediaResolver.prepareTrack(this@DiscoveryRadioService, nextCand, quality, ArrayList()) }.getOrNull()
+            }
+            if (ready != null) {
+                synchronized(queueLock) { preloadedSeedKey = seedKey; preloadedNext = ready }
             }
         }
     }
 
-    private suspend fun handleFeedback(b: Bundle, reply: Messenger) {
+    private fun handleFeedback(b: Bundle, reply: Messenger) {
         val action = b.getString("action").orEmpty()
         val artist = b.getString("artist").orEmpty()
         val title = b.getString("title").orEmpty()
@@ -273,7 +291,7 @@ class DiscoveryRadioService : Service() {
             "unlike" -> RadioPluginStore.removeLike(this, artist, title)
             "dislike" -> {
                 val badArt = RadioPluginStore.primaryArtistLow(artist)
-                waveMutex.withLock {
+                synchronized(queueLock) {
                     if (badArt.isNotEmpty()) candidateQueue.removeAll { RadioPluginStore.primaryArtistLow(it.artist) == badArt }
                     preloadedNext?.let { if (RadioPluginStore.primaryArtistLow(it.artist) == badArt) preloadedNext = null }
                 }
@@ -282,7 +300,8 @@ class DiscoveryRadioService : Service() {
             "early_skip" -> RadioPluginStore.recordEarlySkip(this, artist, title)
             "clear_dislikes" -> RadioPluginStore.clearDislikes(this)
             "clear_queue" -> {
-                waveMutex.withLock { preloadJob?.cancel(); preloadedNext = null; candidateQueue.clear(); lastWaveSeedKey = "" }
+                preloadJob?.cancel()
+                synchronized(queueLock) { preloadedNext = null; candidateQueue.clear(); lastWaveSeedKey = "" }
                 RadioPluginStore.counts()
             }
             else -> RadioPluginStore.counts()
@@ -302,8 +321,9 @@ class DiscoveryRadioService : Service() {
         })
     }
 
-    private suspend fun handleClearCache(reply: Messenger) {
-        waveMutex.withLock { preloadJob?.cancel(); preloadedNext = null }
+    private fun handleClearCache(reply: Messenger) {
+        preloadJob?.cancel()
+        synchronized(queueLock) { preloadedNext = null }
         RadioMediaResolver.clearCache(this)
         sendMsg(reply, MSG_RESULT, Bundle().apply { putBoolean("ok", true) })
     }

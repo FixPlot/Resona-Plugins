@@ -21,6 +21,7 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 data class StreamCandidate(
@@ -37,11 +38,12 @@ object RadioMediaResolver {
 
     private const val MAX_CACHE_BYTES = 140L * 1024L * 1024L
     private val procCounter = AtomicLong(1L)
+    private val activeProcId = AtomicReference<String?>(null)
 
     val metaHttp: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
             .writeTimeout(6, TimeUnit.SECONDS)
             .callTimeout(6, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -50,8 +52,8 @@ object RadioMediaResolver {
 
     val http: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(18, TimeUnit.SECONDS)
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(16, TimeUnit.SECONDS)
             .writeTimeout(12, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
             .followRedirects(true)
@@ -67,6 +69,12 @@ object RadioMediaResolver {
             if (ytdlInited.get()) return
             YoutubeDL.getInstance().init(ctx.applicationContext)
             ytdlInited.set(true)
+        }
+    }
+
+    fun cancelActiveDownload() {
+        activeProcId.getAndSet(null)?.let { id ->
+            runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
         }
     }
 
@@ -116,9 +124,9 @@ object RadioMediaResolver {
     }
 
     private fun formatSelector(quality: String): String = when (quality.lowercase(Locale.US)) {
-        "saver" -> "bestaudio[abr<=80][ext=webm]/bestaudio[abr<=96]/worstaudio/18"
-        "balanced" -> "bestaudio[abr<=140][ext=m4a]/bestaudio[abr<=140]/bestaudio/18"
-        else -> "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/18"
+        "saver" -> "bestaudio[abr<=80]/worstaudio/bestaudio"
+        "balanced" -> "bestaudio[abr<=140][ext=m4a]/bestaudio[abr<=140]/bestaudio"
+        else -> "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio"
     }
 
     private fun findCachedAudio(dir: File, token: String): File? {
@@ -138,7 +146,10 @@ object RadioMediaResolver {
             addOption("-f", formatSelector(quality))
             addOption("-g")
             addOption("--no-playlist")
-            addOption("--socket-timeout", "10")
+            addOption("--force-ipv4")
+            addOption("--no-check-certificates")
+            addOption("--no-warnings")
+            addOption("--socket-timeout", "8")
         }
         val cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion {
             if (it is CancellationException) runCatching { YoutubeDL.getInstance().destroyProcessById(procId) }
@@ -157,28 +168,35 @@ object RadioMediaResolver {
         }
     }
 
-    suspend fun prepareTrack(ctx: Context, rawCand: RadioCandidate, quality: String, diag: MutableList<String>): PreparedRadioTrack? {
+    suspend fun prepareTrack(
+        ctx: Context,
+        rawCand: RadioCandidate,
+        quality: String,
+        diag: MutableList<String>,
+        onStage: (String) -> Unit = {}
+    ): PreparedRadioTrack? {
         val app = ctx.applicationContext
+        onStage("yt-init")
         ensureInit(app)
-        val cand = withTimeoutOrNull(4_000L) { RadioWaveCurator.enrichWithItunes(metaHttp, rawCand) } ?: rawCand
-        val token = stableToken(cand.artist, cand.title)
+        val token = stableToken(rawCand.artist, rawCand.title)
         val aDir = audioDir(app)
 
         var chosenFile = findCachedAudio(aDir, token)
         var chosenSrc = "cache"
 
         if (chosenFile == null) {
-            val primaryArt = cand.artist.substringBefore(',').trim()
+            val primaryArt = rawCand.artist.substringBefore(',').trim()
             val strategies = ArrayList<Pair<String, String>>(3)
-            if (cand.ytVideoId.length == 11) {
-                strategies.add("yt-id" to "https://www.youtube.com/watch?v=${cand.ytVideoId}")
+            if (rawCand.ytVideoId.length == 11) {
+                strategies.add("yt-id" to "https://www.youtube.com/watch?v=${rawCand.ytVideoId}")
             }
-            strategies.add("yt-search" to "ytsearch1:$primaryArt - ${cand.title} official audio")
-            strategies.add("sc-search" to "scsearch1:$primaryArt ${cand.title}")
+            strategies.add("yt-search" to "ytsearch1:$primaryArt - ${rawCand.title} audio")
+            strategies.add("sc-search" to "scsearch1:$primaryArt ${rawCand.title}")
 
             for ((label, target) in strategies) {
                 currentCoroutineContext().ensureActive()
-                val hit = downloadViaYtDlp(aDir, token, target, quality, label, diag)
+                onStage("yt-dlp:$label")
+                val hit = downloadViaYtDlp(aDir, token, target, quality, label, isDirectId = (label == "yt-id"), diag = diag)
                 if (hit != null) {
                     chosenFile = hit
                     chosenSrc = "yt-dlp:$label"
@@ -187,7 +205,8 @@ object RadioMediaResolver {
             }
 
             if (chosenFile == null) {
-                val audiusFile = downloadFromAudius(aDir, token, primaryArt, cand.title)
+                onStage("audius")
+                val audiusFile = downloadFromAudius(aDir, token, primaryArt, rawCand.title)
                 if (audiusFile != null) {
                     chosenFile = audiusFile
                     chosenSrc = "audius"
@@ -201,21 +220,22 @@ object RadioMediaResolver {
         audioFile.setLastModified(System.currentTimeMillis())
         val ext = audioFile.extension.lowercase(Locale.US).ifBlank { "m4a" }
 
+        onStage("meta+art+lrc")
+        val (cand, lrc) = coroutineScope {
+            val itunesDef = async { withTimeoutOrNull(3_500L) { RadioWaveCurator.enrichWithItunes(metaHttp, rawCand) } ?: rawCand }
+            val lrcDef = async { withTimeoutOrNull(3_500L) { fetchLyrics(rawCand.artist, rawCand.title) }.orEmpty() }
+            itunesDef.await() to lrcDef.await()
+        }
+
         val artUrl = cand.artworkUrl.ifBlank {
             if (cand.ytVideoId.length == 11) "https://i.ytimg.com/vi/${cand.ytVideoId}/hqdefault.jpg" else ""
         }
-        val (artFile, lrc) = coroutineScope {
-            val artDef = async {
-                withTimeoutOrNull(4_500L) {
-                    File(artDir(app), "art_${token}.jpg").let { f ->
-                        if (f.exists() && f.length() > 512L) f
-                        else if (artUrl.startsWith("http") && downloadBytes(artUrl, f, 4_000_000)) f
-                        else null
-                    }
-                }
+        val artFile = withTimeoutOrNull(3_500L) {
+            File(artDir(app), "art_${token}.jpg").let { f ->
+                if (f.exists() && f.length() > 512L) f
+                else if (artUrl.startsWith("http") && downloadBytes(artUrl, f, 4_000_000)) f
+                else null
             }
-            val lrcDef = async { withTimeoutOrNull(4_500L) { fetchLyrics(cand.artist, cand.title) }.orEmpty() }
-            artDef.await() to lrcDef.await()
         }
 
         trimCache(app, protectPrefix = "trk_${token}")
@@ -240,19 +260,24 @@ object RadioMediaResolver {
         target: String,
         quality: String,
         label: String,
+        isDirectId: Boolean,
         diag: MutableList<String>
     ): File? {
         val procId = "radio_dl_${procCounter.incrementAndGet()}"
+        activeProcId.set(procId)
         val outTemplate = File(aDir, "trk_${token}.%(ext)s").absolutePath
         val req = YoutubeDLRequest(target).apply {
             addOption("-f", formatSelector(quality))
             addOption("--no-playlist")
             addOption("--no-mtime")
             addOption("--no-part")
+            addOption("--force-ipv4")
+            addOption("--no-check-certificates")
+            addOption("--no-warnings")
             addOption("--max-filesize", "28M")
-            addOption("--socket-timeout", "10")
-            addOption("--retries", "2")
-            addOption("--match-filter", "duration >= 55 & duration <= 600 & !is_live")
+            addOption("--socket-timeout", "8")
+            addOption("--retries", "1")
+            if (!isDirectId) addOption("--match-filter", "duration >= 55 & duration <= 600 & !is_live")
             addOption("-o", outTemplate)
         }
         val cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion {
@@ -261,18 +286,20 @@ object RadioMediaResolver {
         return try {
             YoutubeDL.getInstance().execute(request = req, processId = procId)
             findCachedAudio(aDir, token) ?: run {
-                diag.add("$label:filtered")
+                diag.add("$label:no-file")
                 null
             }
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
             findCachedAudio(aDir, token) ?: run {
-                val msg = (t.message ?: t.javaClass.simpleName).replace('\n', ' ').take(40)
-                diag.add("$label:$msg")
+                val raw = (t.message ?: t.javaClass.simpleName).replace('\n', ' ').trim()
+                val errLine = raw.substringAfter("ERROR:", raw).trim().take(48)
+                diag.add("$label:$errLine")
                 null
             }
         } finally {
+            activeProcId.compareAndSet(procId, null)
             cancelHook?.dispose()
         }
     }
