@@ -42,6 +42,7 @@ class DiscoveryRadioService : Service() {
     override fun onCreate() {
         super.onCreate()
         RadioPluginStore.ensureLoaded(this)
+        RadioMediaResolver.loadProxy(this)
         scope.launch { runCatching { RadioMediaResolver.ensureInit(this@DiscoveryRadioService) } }
         messenger = Messenger(object : Handler(Looper.getMainLooper()) {
             override fun handleMessage(msg: Message) {
@@ -108,7 +109,7 @@ class DiscoveryRadioService : Service() {
         val ver = RadioMediaResolver.ytDlpVersion(this)
         sendMsg(reply, MSG_RESULT, Bundle().apply {
             putBoolean("ok", true)
-            putString("info", "Discovery Radio v1.1.3 (yt-dlp $ver) · likes=$likes · cached=$files")
+            putString("info", "Discovery Radio v1.1.4 (yt-dlp $ver) · likes=$likes · cached=$files")
         })
     }
 

@@ -7,6 +7,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -129,7 +130,36 @@ class PluginInfoActivity : Activity() {
         root.addView(openBtn, blp(10))
         root.addView(testBtn, blp(10))
         root.addView(updateBtn, blp(10))
-        root.addView(clearBtn, blp(14))
+        root.addView(clearBtn, blp(12))
+        val proxyRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val proxyEt = EditText(this).apply {
+            hint = "Proxy (e.g. socks5://127.0.0.1:10808)"
+            setText(RadioMediaResolver.loadProxy(this@PluginInfoActivity))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            textSize = 12.5f
+            isSingleLine = true
+            setPadding(12.dp(), 10.dp(), 12.dp(), 10.dp())
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#141B2D"))
+                setStroke(1.dp(), Color.parseColor("#2A3550"))
+                cornerRadius = 10f * dp
+            }
+        }
+        val saveProxyBtn = Button(this).apply {
+            text = "Save"
+            setTextColor(Color.parseColor("#081018"))
+            typeface = Typeface.DEFAULT_BOLD
+            textSize = 12f
+            background = GradientDrawable().apply { setColor(Color.parseColor("#38BDF8")); cornerRadius = 10f * dp }
+            setOnClickListener {
+                RadioMediaResolver.setProxy(this@PluginInfoActivity, proxyEt.text.toString())
+                Toast.makeText(this@PluginInfoActivity, "Proxy saved", Toast.LENGTH_SHORT).show()
+            }
+        }
+        proxyRow.addView(proxyEt, LinearLayout.LayoutParams(0, 42.dp(), 1f).apply { marginEnd = 8.dp() })
+        proxyRow.addView(saveProxyBtn, LinearLayout.LayoutParams(72.dp(), 42.dp()))
+        root.addView(proxyRow, lp(12))
         root.addView(logTv, lp(8))
         scroll.addView(root)
         setContentView(scroll)
@@ -145,9 +175,11 @@ class PluginInfoActivity : Activity() {
             lines.add("[$sec] $s")
             runOnUiThread { logTv.text = lines.joinToString("\n") }
         }
-        log("Building wave (Geoxor - Moonlight)...")
+        log("Checking network + VPN...")
         scope.launch {
             withContext(Dispatchers.IO) {
+                log(RadioMediaResolver.quickNetCheck(this@PluginInfoActivity))
+                log("Building wave (Geoxor - Moonlight)...")
                 val wave = runCatching {
                     RadioWaveCurator.buildWave(RadioMediaResolver.metaHttp, "Geoxor", "Moonlight", "", "", "[]", "[]", emptySet())
                 }.getOrDefault(emptyList())

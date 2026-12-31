@@ -39,6 +39,55 @@ object RadioMediaResolver {
     private const val MAX_CACHE_BYTES = 140L * 1024L * 1024L
     private val procCounter = AtomicLong(1L)
     private val activeProcId = AtomicReference<String?>(null)
+    @Volatile private var cachedProxy: String = ""
+
+    fun loadProxy(ctx: Context): String {
+        val v = ctx.applicationContext.getSharedPreferences("resona_radio_prefs", Context.MODE_PRIVATE)
+            .getString("proxy_url", "").orEmpty().trim()
+        cachedProxy = v
+        return v
+    }
+
+    fun setProxy(ctx: Context, raw: String) {
+        val v = raw.trim()
+        cachedProxy = v
+        ctx.applicationContext.getSharedPreferences("resona_radio_prefs", Context.MODE_PRIVATE)
+            .edit().putString("proxy_url", v).apply()
+    }
+
+    private fun parseProxy(raw: String): java.net.Proxy? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        val uri = runCatching { java.net.URI(if ("://" in s) s else "http://$s") }.getOrNull() ?: return null
+        val host = uri.host ?: return null
+        val port = if (uri.port > 0) uri.port else return null
+        val type = if (uri.scheme.orEmpty().startsWith("socks", ignoreCase = true))
+            java.net.Proxy.Type.SOCKS else java.net.Proxy.Type.HTTP
+        return java.net.Proxy(type, java.net.InetSocketAddress.createUnresolved(host, port))
+    }
+
+    private val dynamicProxySelector = object : java.net.ProxySelector() {
+        override fun select(uri: java.net.URI?): List<java.net.Proxy> {
+            val p = parseProxy(cachedProxy)
+            if (p != null) return listOf(p)
+            return runCatching { java.net.ProxySelector.getDefault()?.select(uri) }.getOrNull()
+                ?.takeIf { it.isNotEmpty() } ?: listOf(java.net.Proxy.NO_PROXY)
+        }
+        override fun connectFailed(uri: java.net.URI?, sa: java.net.SocketAddress?, ioe: java.io.IOException?) {}
+    }
+
+    fun quickNetCheck(ctx: Context): String {
+        loadProxy(ctx)
+        val geo = runCatching {
+            metaHttp.newCall(Request.Builder().url("https://api.country.is/").header("User-Agent", BROWSER_UA).build())
+                .execute().use { r -> if (r.isSuccessful) r.body?.string().orEmpty().take(60) else "HTTP ${r.code}" }
+        }.getOrElse { "${it.javaClass.simpleName}: ${it.message?.take(36)}" }
+        val yt = runCatching {
+            metaHttp.newCall(Request.Builder().url("https://www.youtube.com/generate_204").header("User-Agent", BROWSER_UA).build())
+                .execute().use { r -> "HTTP ${r.code}" }
+        }.getOrElse { "${it.javaClass.simpleName}: ${it.message?.take(180)}" }
+        return "net: $geo | yt=$yt"
+    }
 
     val metaHttp: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -46,6 +95,7 @@ object RadioMediaResolver {
             .readTimeout(6, TimeUnit.SECONDS)
             .writeTimeout(6, TimeUnit.SECONDS)
             .callTimeout(6, TimeUnit.SECONDS)
+            .proxySelector(dynamicProxySelector)
             .followRedirects(true)
             .build()
     }
@@ -56,6 +106,7 @@ object RadioMediaResolver {
             .readTimeout(16, TimeUnit.SECONDS)
             .writeTimeout(12, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
+            .proxySelector(dynamicProxySelector)
             .followRedirects(true)
             .build()
     }
@@ -64,6 +115,7 @@ object RadioMediaResolver {
     private val ytdlLock = Any()
 
     fun ensureInit(ctx: Context) {
+        loadProxy(ctx)
         if (ytdlInited.get()) return
         synchronized(ytdlLock) {
             if (ytdlInited.get()) return
@@ -150,6 +202,7 @@ object RadioMediaResolver {
             addOption("--no-check-certificates")
             addOption("--no-warnings")
             addOption("--socket-timeout", "8")
+            if (cachedProxy.isNotBlank()) addOption("--proxy", cachedProxy)
         }
         val cancelHook = currentCoroutineContext()[Job]?.invokeOnCompletion {
             if (it is CancellationException) runCatching { YoutubeDL.getInstance().destroyProcessById(procId) }
@@ -277,6 +330,9 @@ object RadioMediaResolver {
             addOption("--max-filesize", "28M")
             addOption("--socket-timeout", "8")
             addOption("--retries", "1")
+            addOption("--extractor-retries", "0")
+            addOption("--fragment-retries", "1")
+            if (cachedProxy.isNotBlank()) addOption("--proxy", cachedProxy)
             if (!isDirectId) addOption("--match-filter", "duration >= 55 & duration <= 600 & !is_live")
             addOption("-o", outTemplate)
         }
@@ -294,7 +350,7 @@ object RadioMediaResolver {
         } catch (t: Throwable) {
             findCachedAudio(aDir, token) ?: run {
                 val raw = (t.message ?: t.javaClass.simpleName).replace('\n', ' ').trim()
-                val errLine = raw.substringAfter("ERROR:", raw).trim().take(48)
+                val errLine = raw.substringAfter("ERROR:", raw).trim().take(180)
                 diag.add("$label:$errLine")
                 null
             }
