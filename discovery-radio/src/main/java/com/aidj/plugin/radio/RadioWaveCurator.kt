@@ -99,12 +99,13 @@ object RadioWaveCurator {
                 }
             }
 
-            val ranked = dedup.values.sortedByDescending { c ->
+            val ranked = dedup.values.map { c ->
                 val artLow = RadioPluginStore.primaryArtistLow(c.artist)
                 val vidBonus = if (c.ytVideoId.length == 11) 1.4f else 0f
                 val pen = RadioPluginStore.artistPenalty(artLow)
-                c.scoreBoost + vidBonus - pen + (Math.random().toFloat() * 2.2f)
-            }
+                val score = c.scoreBoost + vidBonus - pen + (Math.random().toFloat() * 2.2f)
+                score to c
+            }.sortedByDescending { it.first }.map { it.second }
 
             val out = ArrayList<RadioCandidate>(24)
             val artCounts = HashMap<String, Int>()
