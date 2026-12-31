@@ -105,7 +105,7 @@ class DiscoveryRadioService : Service() {
         val (_, files) = RadioMediaResolver.cacheStats(this)
         sendMsg(reply, MSG_RESULT, Bundle().apply {
             putBoolean("ok", true)
-            putString("info", "Discovery Radio v1.1.0 (yt-dlp ${RadioMediaResolver.ytDlpVersion(this@DiscoveryRadioService)}) · likes=$likes · cached=$files")
+            putString("info", "Discovery Radio v1.1.1 (yt-dlp ${RadioMediaResolver.ytDlpVersion(this@DiscoveryRadioService)}) · likes=$likes · cached=$files")
         })
     }
 
@@ -149,9 +149,11 @@ class DiscoveryRadioService : Service() {
             }
         }
 
-        val diag = ArrayList<String>(8)
+        val diag = java.util.Collections.synchronizedList(ArrayList<String>(8))
         val waveSeedKey = "${seedArtist.trim()}::${seedTitle.trim()}::${moodPrompt.trim()}::$quality".lowercase(Locale.ROOT)
-        val prepared = withTimeoutOrNull(46_000L) {
+        val resultDeferred = CompletableDeferred<PreparedRadioTrack?>()
+        val workerJob = scope.launch {
+            val res = runCatching {
             waveMutex.withLock {
                 if (clearQueue) {
                     preloadedNext = null; candidateQueue.clear(); lastWaveSeedKey = ""
@@ -202,6 +204,13 @@ class DiscoveryRadioService : Service() {
                 }
                 built
             }
+            }.onFailure { diag.add("err:${it.javaClass.simpleName.take(16)}") }.getOrNull()
+            resultDeferred.complete(res)
+        }
+        val prepared = withTimeoutOrNull(35_000L) { resultDeferred.await() }
+        if (prepared == null && workerJob.isActive) {
+            diag.add("watchdog-35s")
+            workerJob.cancel()
         }
 
         if (prepared == null) {
