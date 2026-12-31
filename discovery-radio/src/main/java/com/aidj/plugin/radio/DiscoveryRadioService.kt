@@ -105,7 +105,7 @@ class DiscoveryRadioService : Service() {
         val (_, files) = RadioMediaResolver.cacheStats(this)
         sendMsg(reply, MSG_RESULT, Bundle().apply {
             putBoolean("ok", true)
-            putString("info", "Discovery Radio v1.1.0 (yt-dlp ${RadioMediaResolver.ytDlpVersion(this)}) · likes=$likes · cached=$files")
+            putString("info", "Discovery Radio v1.1.0 (yt-dlp ${RadioMediaResolver.ytDlpVersion(this@DiscoveryRadioService)}) · likes=$likes · cached=$files")
         })
     }
 
