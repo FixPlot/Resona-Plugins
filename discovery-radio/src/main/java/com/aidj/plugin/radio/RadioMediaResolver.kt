@@ -201,7 +201,8 @@ object RadioMediaResolver {
             addOption("--force-ipv4")
             addOption("--no-check-certificates")
             addOption("--no-warnings")
-            addOption("--extractor-args", "youtube:player_client=android_vr,android,web")
+            addOption("--newline")
+            addOption("--extractor-args", "youtube:player_client=android_vr")
             addOption("--socket-timeout", "8")
             if (cachedProxy.isNotBlank()) addOption("--proxy", cachedProxy)
         }
@@ -282,21 +283,28 @@ object RadioMediaResolver {
         val ext = audioFile.extension.lowercase(Locale.US).ifBlank { "m4a" }
 
         onStage("meta+art+lrc")
-        val (cand, lrc) = coroutineScope {
-            val itunesDef = async { withTimeoutOrNull(3_500L) { RadioWaveCurator.enrichWithItunes(metaHttp, rawCand) } ?: rawCand }
-            val lrcDef = async { withTimeoutOrNull(3_500L) { fetchLyrics(rawCand.artist, rawCand.title) }.orEmpty() }
-            itunesDef.await() to lrcDef.await()
+        val (cand, artFile, lrc) = coroutineScope {
+            val artAndMetaDef = async {
+                val enriched = if (rawCand.artworkUrl.isNotBlank() && rawCand.durationMs > 0L) rawCand
+                else withTimeoutOrNull(2_500L) { RadioWaveCurator.enrichWithItunes(metaHttp, rawCand) } ?: rawCand
+                val u = enriched.artworkUrl.ifBlank {
+                    if (enriched.ytVideoId.length == 11) "https://i.ytimg.com/vi/${enriched.ytVideoId}/hqdefault.jpg" else ""
+                }
+                val f = withTimeoutOrNull(3_000L) {
+                    File(artDir(app), "art_${token}.jpg").let { file ->
+                        if (file.exists() && file.length() > 512L) file
+                        else if (u.startsWith("http") && downloadBytes(u, file, 4_000_000)) file
+                        else null
+                    }
+                }
+                enriched to f
+            }
+            val lrcDef = async { withTimeoutOrNull(2_800L) { fetchLyrics(rawCand.artist, rawCand.title) }.orEmpty() }
+            val (c, f) = artAndMetaDef.await()
+            Triple(c, f, lrcDef.await())
         }
-
         val artUrl = cand.artworkUrl.ifBlank {
             if (cand.ytVideoId.length == 11) "https://i.ytimg.com/vi/${cand.ytVideoId}/hqdefault.jpg" else ""
-        }
-        val artFile = withTimeoutOrNull(3_500L) {
-            File(artDir(app), "art_${token}.jpg").let { f ->
-                if (f.exists() && f.length() > 512L) f
-                else if (artUrl.startsWith("http") && downloadBytes(artUrl, f, 4_000_000)) f
-                else null
-            }
         }
 
         trimCache(app, protectPrefix = "trk_${token}")
@@ -336,7 +344,8 @@ object RadioMediaResolver {
             addOption("--force-ipv4")
             addOption("--no-check-certificates")
             addOption("--no-warnings")
-            addOption("--extractor-args", "youtube:player_client=android_vr,android,web")
+            addOption("--newline")
+            addOption("--extractor-args", "youtube:player_client=android_vr")
             addOption("--max-filesize", "28M")
             addOption("--http-chunk-size", "1M")
             addOption("--concurrent-fragments", "4")
