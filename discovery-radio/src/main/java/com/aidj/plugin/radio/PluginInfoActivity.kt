@@ -189,6 +189,7 @@ class PluginInfoActivity : Activity() {
                 val diag = ArrayList<String>()
                 val res = RadioMediaResolver.prepareTrack(this@PluginInfoActivity, cand, "balanced", diag) { st -> log("stage: $st") }
                 if (res != null) {
+                    if (diag.isNotEmpty()) log("notes: ${diag.joinToString(" | ")}")
                     val kb = res.audioFile.length() / 1024
                     log("OK! ${res.sourceLabel} -> ${res.audioExt} ($kb KB), art=${res.artFile != null}, lrc=${res.lrcText.length}ch")
                 } else {

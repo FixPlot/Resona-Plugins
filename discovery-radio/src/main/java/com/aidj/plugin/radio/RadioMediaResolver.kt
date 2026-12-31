@@ -202,7 +202,6 @@ object RadioMediaResolver {
             addOption("--no-check-certificates")
             addOption("--no-warnings")
             addOption("--newline")
-            addOption("--extractor-args", "youtube:player_client=android_vr")
             addOption("--socket-timeout", "8")
             if (cachedProxy.isNotBlank()) addOption("--proxy", cachedProxy)
         }
@@ -244,8 +243,9 @@ object RadioMediaResolver {
             val strategies = ArrayList<Pair<String, String>>(3)
             if (rawCand.ytVideoId.length == 11) {
                 strategies.add("yt-id" to "https://www.youtube.com/watch?v=${rawCand.ytVideoId}")
+            } else {
+                strategies.add("yt-search" to "ytsearch1:$primaryArt - ${rawCand.title} audio")
             }
-            strategies.add("yt-search" to "ytsearch1:$primaryArt - ${rawCand.title} audio")
             strategies.add("sc-search" to "scsearch1:$primaryArt ${rawCand.title}")
 
             for ((label, target) in strategies) {
@@ -338,7 +338,6 @@ object RadioMediaResolver {
             addOption("--no-check-certificates")
             addOption("--no-warnings")
             addOption("--newline")
-            addOption("--extractor-args", "youtube:player_client=android_vr")
             addOption("--max-filesize", "28M")
             addOption("--http-chunk-size", "1M")
             addOption("--concurrent-fragments", "4")

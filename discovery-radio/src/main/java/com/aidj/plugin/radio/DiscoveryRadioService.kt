@@ -109,7 +109,7 @@ class DiscoveryRadioService : Service() {
         val ver = RadioMediaResolver.ytDlpVersion(this)
         sendMsg(reply, MSG_RESULT, Bundle().apply {
             putBoolean("ok", true)
-            putString("info", "Discovery Radio v1.1.6 (yt-dlp $ver) · likes=$likes · cached=$files")
+            putString("info", "Discovery Radio v1.1.7 (yt-dlp $ver) · likes=$likes · cached=$files")
         })
     }
 
