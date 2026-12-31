@@ -42,6 +42,7 @@ class DiscoveryRadioService : Service() {
     override fun onCreate() {
         super.onCreate()
         RadioPluginStore.ensureLoaded(this)
+        scope.launch { runCatching { RadioMediaResolver.ensureInit(this@DiscoveryRadioService) } }
         messenger = Messenger(object : Handler(Looper.getMainLooper()) {
             override fun handleMessage(msg: Message) {
                 val reply = msg.replyTo ?: return
@@ -104,17 +105,16 @@ class DiscoveryRadioService : Service() {
         val (_, files) = RadioMediaResolver.cacheStats(this)
         sendMsg(reply, MSG_RESULT, Bundle().apply {
             putBoolean("ok", true)
-            putString("info", "Discovery Radio v1.0.1 · likes=$likes · cached=$files")
+            putString("info", "Discovery Radio v1.1.0 (yt-dlp ${RadioMediaResolver.ytDlpVersion(this)}) · likes=$likes · cached=$files")
         })
     }
 
     private suspend fun handleResolveAudio(b: Bundle, reply: Messenger) {
         val hit = withTimeoutOrNull(22_000L) {
             RadioMediaResolver.resolveFirstStream(
+                ctx = this@DiscoveryRadioService,
                 artist = b.getString("artist").orEmpty(),
                 title = b.getString("title").orEmpty(),
-                album = b.getString("album").orEmpty(),
-                durationMs = b.getLong("durationMs", 0L),
                 videoId = b.getString("videoId").orEmpty(),
                 quality = b.getString("audioQuality").orEmpty().ifBlank { "high" }
             )
@@ -151,7 +151,7 @@ class DiscoveryRadioService : Service() {
 
         val diag = ArrayList<String>(8)
         val waveSeedKey = "${seedArtist.trim()}::${seedTitle.trim()}::${moodPrompt.trim()}::$quality".lowercase(Locale.ROOT)
-        val prepared = withTimeoutOrNull(38_000L) {
+        val prepared = withTimeoutOrNull(46_000L) {
             waveMutex.withLock {
                 if (clearQueue) {
                     preloadedNext = null; candidateQueue.clear(); lastWaveSeedKey = ""
@@ -193,7 +193,7 @@ class DiscoveryRadioService : Service() {
                     if (k.isEmpty() || k in excludeKeys || RadioPluginStore.isBlockedKey(k)) continue
                     tries++
                     sendProgress(reply, (if (isEn) "Loading: " else "Загружаю: ") + "${cand.artist} — ${cand.title}")
-                    built = withTimeoutOrNull(16_000L) {
+                    built = withTimeoutOrNull(28_000L) {
                         runCatching { RadioMediaResolver.prepareTrack(this@DiscoveryRadioService, cand, quality, diag) }
                             .onFailure { diag.add(it.javaClass.simpleName.take(18)) }
                             .getOrNull()
@@ -238,7 +238,7 @@ class DiscoveryRadioService : Service() {
         if (preloadJob?.isActive == true || preloadedNext != null) return
         preloadJob = scope.launch {
             delay(2_200L)
-            withTimeoutOrNull(20_000L) {
+            withTimeoutOrNull(32_000L) {
                 waveMutex.withLock {
                     if (preloadedNext != null || candidateQueue.isEmpty()) return@withLock
                     val nextCand = candidateQueue.firstOrNull { c ->

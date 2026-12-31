@@ -11,8 +11,12 @@ android {
         applicationId = "com.aidj.plugin.radio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.1.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     val ksPath = System.getenv("PLUGIN_KEYSTORE_PATH")
@@ -35,13 +39,15 @@ android {
     }
 
     compileOptions {
-        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += listOf(
                 "META-INF/DEPENDENCIES",
@@ -59,6 +65,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.0.4")
-    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.24.6")
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
 }
