@@ -210,14 +210,7 @@ object RadioMediaResolver {
             if (it is CancellationException) runCatching { YoutubeDL.getInstance().destroyProcessById(procId) }
         }
         return try {
-            val resp = var lastPct = -25
-            YoutubeDL.getInstance().execute(request = req, processId = procId, callback = { prog, _, _ ->
-                val p = prog.toInt()
-                if (p in 0..100 && p >= lastPct + 25) {
-                    lastPct = p
-                    onStage("dl:$label $p%")
-                }
-            })
+            val resp = YoutubeDL.getInstance().execute(request = req, processId = procId)
             val url = resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") } ?: return null
             val mime = if ("mime=audio%2Fwebm" in url || "mime=audio/webm" in url) "audio/webm" else "audio/mp4"
             StreamCandidate(url, mime, BROWSER_UA, videoId, "yt-dlp")
@@ -361,7 +354,14 @@ object RadioMediaResolver {
             if (it is CancellationException) runCatching { YoutubeDL.getInstance().destroyProcessById(procId) }
         }
         return try {
-            YoutubeDL.getInstance().execute(request = req, processId = procId)
+            var lastPct = -25
+            YoutubeDL.getInstance().execute(request = req, processId = procId, callback = { prog, _, _ ->
+                val pct = prog.toInt()
+                if (pct in 0..100 && pct >= lastPct + 25) {
+                    lastPct = pct
+                    onStage("dl:$label $pct%")
+                }
+            })
             findCachedAudio(aDir, token) ?: run {
                 diag.add("$label:no-file")
                 null
