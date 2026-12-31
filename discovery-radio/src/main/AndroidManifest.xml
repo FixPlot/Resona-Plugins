@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <queries>
+        <package android:name="com.aidj.app" />
+        <package android:name="com.aidj.app.debug" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+        <activity
+            android:name=".PluginInfoActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".DiscoveryRadioService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.aidj.app.PLUGIN_SERVICE" />
+            </intent-filter>
+            <meta-data android:name="com.aidj.plugin.id" android:value="discovery_radio" />
+            <meta-data android:name="com.aidj.plugin.name" android:value="Resona Discovery Radio" />
+            <meta-data android:name="com.aidj.plugin.description" android:value="Smart discovery wave (YT Music Automix, Deezer, SoundCloud, Audius), studio-track filter &amp; saved radio likes." />
+            <meta-data android:name="com.aidj.plugin.capabilities" android:value="radio_engine,radio_resolver" />
+            <meta-data android:name="com.aidj.plugin.api_version" android:value="1" />
+        </service>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.aidj.plugin.radio.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>

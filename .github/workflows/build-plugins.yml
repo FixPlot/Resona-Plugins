@@ -266,3 +266,62 @@ jobs:
             - **Size:** ${{ steps.pkg.outputs.size }}
             - **SHA-256:** `${{ steps.pkg.outputs.sha }}`
           files: ${{ steps.pkg.outputs.apk }}
+
+  build-discovery-radio:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Decode release keystore (optional)
+        env:
+          PLUGIN_KEYSTORE_B64: ${{ secrets.PLUGIN_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$PLUGIN_KEYSTORE_B64" ]; then
+            echo "$PLUGIN_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/plugin.jks"
+            echo "PLUGIN_KEYSTORE_PATH=$RUNNER_TEMP/plugin.jks" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Discovery Radio APK
+        env:
+          PLUGIN_KEYSTORE_PASS: ${{ secrets.PLUGIN_KEYSTORE_PASS }}
+          PLUGIN_KEY_ALIAS: ${{ secrets.PLUGIN_KEY_ALIAS }}
+          PLUGIN_KEY_PASS: ${{ secrets.PLUGIN_KEY_PASS }}
+        run: |
+          gradle :discovery-radio:assembleRelease --no-daemon
+
+      - name: Prepare release asset
+        id: pkg
+        run: |
+          VER=$(grep -oP 'versionName\s*=\s*"\K[^"]+' discovery-radio/build.gradle.kts)
+          APK="Resona-DiscoveryRadio-v${VER}.apk"
+          cp discovery-radio/build/outputs/apk/release/discovery-radio-release*.apk "$APK"
+          SHA=$(sha256sum "$APK" | awk '{print $1}')
+          SIZE=$(du -h "$APK" | awk '{print $1}')
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+          echo "Built $APK ($SIZE) SHA256=$SHA"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: discovery-radio-v${{ steps.pkg.outputs.ver }}
+          name: Resona Discovery Radio v${{ steps.pkg.outputs.ver }}
+          body: |
+            Companion APK plugin for **Resona** (Plugin API v1).
+            - **Discovery Wave:** YT Music Automix, mood search, Deezer Radio, SoundCloud & Audius
+            - **Studio Filter:** skips slowed/nightcore/live/karaoke junk, prefers official Art Tracks
+            - **Saved Likes:** stores liked radio tracks locally inside the plugin
+            - **Size:** ${{ steps.pkg.outputs.size }}
+            - **SHA-256:** `${{ steps.pkg.outputs.sha }}`
+          files: ${{ steps.pkg.outputs.apk }}

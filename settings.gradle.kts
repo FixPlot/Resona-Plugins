@@ -10,8 +10,10 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven("https://jitpack.io")
     }
 }
 rootProject.name = "ResonaPlugins"
 include(":neural-lyrics")
 include(":stem-engine")
+include(":discovery-radio")
