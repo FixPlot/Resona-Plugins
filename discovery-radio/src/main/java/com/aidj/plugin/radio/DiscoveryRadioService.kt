@@ -109,7 +109,7 @@ class DiscoveryRadioService : Service() {
         val ver = RadioMediaResolver.ytDlpVersion(this)
         sendMsg(reply, MSG_RESULT, Bundle().apply {
             putBoolean("ok", true)
-            putString("info", "Discovery Radio v1.1.9 (yt-dlp $ver) · likes=$likes · cached=$files")
+            putString("info", "Discovery Radio v1.1.10 (yt-dlp $ver) · likes=$likes · cached=$files")
         })
     }
 
@@ -222,7 +222,7 @@ class DiscoveryRadioService : Service() {
         }
 
         val prepared = try {
-            withTimeoutOrNull(50_000L) { resultDeferred.await() }
+            withTimeoutOrNull(80_000L) { resultDeferred.await() }
         } finally {
             if (workerJob.isActive) {
                 workerJob.cancel()
@@ -232,7 +232,7 @@ class DiscoveryRadioService : Service() {
 
         if (prepared == null) {
             val stNow = stage.get()
-            val detail = diag.distinct().takeLast(3).joinToString(", ").ifBlank { "watchdog-45s@$stNow" }
+            val detail = diag.distinct().takeLast(3).joinToString(", ").ifBlank { "watchdog-80s@$stNow" }
             val msg = if (isEn) "Couldn't load track ($detail)" else "Не удалось загрузить трек ($detail)"
             sendErr(reply, msg)
             return
@@ -274,7 +274,7 @@ class DiscoveryRadioService : Service() {
                 if (found != null) candidateQueue.remove(found)
                 found
             } ?: return@launch
-            val ready = withTimeoutOrNull(35_000L) {
+            val ready = withTimeoutOrNull(80_000L) {
                 runCatching { RadioMediaResolver.prepareTrack(this@DiscoveryRadioService, nextCand, quality, ArrayList()) }.getOrNull()
             }
             if (ready != null) {
