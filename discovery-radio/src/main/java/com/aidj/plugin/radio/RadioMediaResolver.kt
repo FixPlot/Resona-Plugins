@@ -10,7 +10,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -230,15 +232,25 @@ object RadioMediaResolver {
         onStage: (String) -> Unit = {}
     ): PreparedRadioTrack? {
         val app = ctx.applicationContext
-        onStage("yt-init")
-        ensureInit(app)
+        loadProxy(app)
         val token = stableToken(rawCand.artist, rawCand.title)
         val aDir = audioDir(app)
 
         var chosenFile = findCachedAudio(aDir, token)
         var chosenSrc = "cache"
 
+        if (chosenFile == null && rawCand.ytVideoId.length == 11) {
+            val fastHit = downloadViaInnerTube(aDir, token, rawCand.ytVideoId, quality, diag, onStage)
+            if (fastHit != null) {
+                chosenFile = fastHit
+                chosenSrc = "innertube"
+            }
+        }
+
         if (chosenFile == null) {
+            onStage("yt-init")
+            ensureInit(app)
+            val ytCache = ytdlpCacheDir(app)
             val primaryArt = rawCand.artist.substringBefore(',').trim()
             val strategies = ArrayList<Pair<String, String>>(3)
             if (rawCand.ytVideoId.length == 11) {
@@ -251,7 +263,7 @@ object RadioMediaResolver {
             for ((label, target) in strategies) {
                 currentCoroutineContext().ensureActive()
                 onStage("yt-dlp:$label")
-                val hit = downloadViaYtDlp(aDir, token, target, quality, label, isDirectId = (label == "yt-id"), diag = diag, onStage = onStage)
+                val hit = downloadViaYtDlp(aDir, ytCache, token, target, quality, label, isDirectId = (label == "yt-id"), diag = diag, onStage = onStage)
                 if (hit != null) {
                     chosenFile = hit
                     chosenSrc = "yt-dlp:$label"
@@ -316,8 +328,170 @@ object RadioMediaResolver {
         )
     }
 
+    private fun ytdlpCacheDir(ctx: Context): File =
+        File(ctx.applicationContext.filesDir, "ytdlp_cache").apply { mkdirs() }
+
+    private suspend fun downloadViaInnerTube(
+        aDir: File,
+        token: String,
+        videoId: String,
+        quality: String,
+        diag: MutableList<String>,
+        onStage: (String) -> Unit
+    ): File? {
+        data class ClientSpec(
+            val tag: String,
+            val clientName: String,
+            val clientVersion: String,
+            val clientId: String,
+            val ua: String,
+            val extra: Map<String, Any>
+        )
+        val clients = listOf(
+            ClientSpec(
+                tag = "vr",
+                clientName = "ANDROID_VR",
+                clientVersion = "1.65.10",
+                clientId = "28",
+                ua = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+                extra = mapOf("deviceMake" to "Oculus", "deviceModel" to "Quest 3", "osName" to "Android", "osVersion" to "12L", "androidSdkVersion" to 32)
+            ),
+            ClientSpec(
+                tag = "ios",
+                clientName = "IOS",
+                clientVersion = "20.10.4",
+                clientId = "5",
+                ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                extra = mapOf("deviceMake" to "Apple", "deviceModel" to "iPhone16,2", "osName" to "iPhone", "osVersion" to "18.3.2.22D82")
+            )
+        )
+
+        val jsonMt = "application/json; charset=utf-8".toMediaType()
+        for (cl in clients) {
+            currentCoroutineContext().ensureActive()
+            onStage("fast:${cl.tag}")
+            val clientObj = JSONObject().apply {
+                put("clientName", cl.clientName)
+                put("clientVersion", cl.clientVersion)
+                put("hl", "en")
+                put("gl", "US")
+                cl.extra.forEach { (k, v) -> put(k, v) }
+            }
+            val payload = JSONObject().apply {
+                put("videoId", videoId)
+                put("contentCheckOk", true)
+                put("racyCheckOk", true)
+                put("context", JSONObject().put("client", clientObj))
+            }
+            val req = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                .header("User-Agent", cl.ua)
+                .header("X-YouTube-Client-Name", cl.clientId)
+                .header("X-YouTube-Client-Version", cl.clientVersion)
+                .header("Origin", "https://www.youtube.com")
+                .post(payload.toString().toRequestBody(jsonMt))
+                .build()
+
+            val bodyStr = runCatching {
+                metaHttp.newCall(req).execute().use { r ->
+                    if (!r.isSuccessful) { diag.add("fast-${cl.tag}:HTTP${r.code}"); null }
+                    else r.body?.string()
+                }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                diag.add("fast-${cl.tag}:${it.javaClass.simpleName.take(16)}")
+            }.getOrNull() ?: continue
+
+            val root = runCatching { JSONObject(bodyStr) }.getOrNull() ?: continue
+            val pStatus = root.optJSONObject("playabilityStatus")
+            val st = pStatus?.optString("status").orEmpty()
+            if (st != "OK") {
+                val rsn = pStatus?.optString("reason").orEmpty().take(28)
+                diag.add("fast-${cl.tag}:$st${if (rsn.isNotEmpty()) ":$rsn" else ""}")
+                continue
+            }
+            val formats = root.optJSONObject("streamingData")?.optJSONArray("adaptiveFormats")
+            if (formats == null || formats.length() == 0) {
+                diag.add("fast-${cl.tag}:no-fmts")
+                continue
+            }
+
+            data class Fmt(val url: String, val ext: String, val bitrate: Int, val isM4a: Boolean)
+            val cands = ArrayList<Fmt>()
+            for (i in 0 until formats.length()) {
+                val f = formats.optJSONObject(i) ?: continue
+                val mime = f.optString("mimeType").lowercase(Locale.US)
+                if (!mime.startsWith("audio/")) continue
+                val u = f.optString("url")
+                if (!u.startsWith("http")) continue
+                val br = f.optInt("bitrate", 0)
+                val isM4a = "mp4" in mime || "m4a" in mime
+                val ext = if (isM4a) "m4a" else if ("webm" in mime) "webm" else "m4a"
+                cands.add(Fmt(u, ext, br, isM4a))
+            }
+            if (cands.isEmpty()) {
+                diag.add("fast-${cl.tag}:cipher-only")
+                continue
+            }
+
+            val picked = when (quality.lowercase(Locale.US)) {
+                "saver" -> cands.filter { it.bitrate in 40_000..90_000 }.minByOrNull { it.bitrate } ?: cands.minByOrNull { it.bitrate }
+                "balanced" -> cands.filter { it.isM4a && it.bitrate <= 160_000 }.maxByOrNull { it.bitrate }
+                    ?: cands.filter { it.bitrate <= 160_000 }.maxByOrNull { it.bitrate }
+                    ?: cands.maxByOrNull { it.bitrate }
+                else -> cands.filter { it.isM4a }.maxByOrNull { it.bitrate } ?: cands.maxByOrNull { it.bitrate }
+            } ?: continue
+
+            onStage("fast:dl ${picked.ext}")
+            val outFile = File(aDir, "trk_${token}.${picked.ext}")
+            val tmp = File(aDir, "trk_${token}.${picked.ext}.tmp")
+            val ok = runCatching {
+                val dlReq = Request.Builder()
+                    .url(picked.url)
+                    .header("User-Agent", cl.ua)
+                    .header("Range", "bytes=0-")
+                    .build()
+                http.newCall(dlReq).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        diag.add("fast-${cl.tag}-dl:HTTP${resp.code}")
+                        return@use false
+                    }
+                    val b = resp.body ?: return@use false
+                    var tot = 0L
+                    val buf = ByteArray(65536)
+                    b.byteStream().use { ins ->
+                        FileOutputStream(tmp).use { fos ->
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val n = ins.read(buf)
+                                if (n <= 0) break
+                                tot += n
+                                if (tot > 28_000_000L) { tmp.delete(); return@use false }
+                                fos.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    tot >= 64_000L
+                }
+            }.onFailure {
+                runCatching { tmp.delete() }
+                if (it is CancellationException) throw it
+                diag.add("fast-${cl.tag}-dl:${it.javaClass.simpleName.take(16)}")
+            }.getOrDefault(false)
+
+            if (ok && tmp.exists()) {
+                if (!tmp.renameTo(outFile)) { tmp.copyTo(outFile, overwrite = true); tmp.delete() }
+                return outFile
+            } else {
+                runCatching { tmp.delete() }
+            }
+        }
+        return null
+    }
+
     private suspend fun downloadViaYtDlp(
         aDir: File,
+        ytCacheDir: File,
         token: String,
         target: String,
         quality: String,
@@ -334,6 +508,8 @@ object RadioMediaResolver {
             addOption("--no-playlist")
             addOption("--no-mtime")
             addOption("--no-part")
+            addOption("--cache-dir", ytCacheDir.absolutePath)
+            addOption("--extractor-args", "youtube:skip=hls,dash,translated_subs")
             addOption("--force-ipv4")
             addOption("--no-check-certificates")
             addOption("--no-warnings")
