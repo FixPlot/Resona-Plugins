@@ -201,6 +201,7 @@ object RadioMediaResolver {
             addOption("--force-ipv4")
             addOption("--no-check-certificates")
             addOption("--no-warnings")
+            addOption("--extractor-args", "youtube:player_client=android_vr,android,web")
             addOption("--socket-timeout", "8")
             if (cachedProxy.isNotBlank()) addOption("--proxy", cachedProxy)
         }
@@ -208,7 +209,14 @@ object RadioMediaResolver {
             if (it is CancellationException) runCatching { YoutubeDL.getInstance().destroyProcessById(procId) }
         }
         return try {
-            val resp = YoutubeDL.getInstance().execute(request = req, processId = procId)
+            val resp = var lastPct = -25
+            YoutubeDL.getInstance().execute(request = req, processId = procId, callback = { prog, _, _ ->
+                val p = prog.toInt()
+                if (p in 0..100 && p >= lastPct + 25) {
+                    lastPct = p
+                    onStage("dl:$label $p%")
+                }
+            })
             val url = resp.out.lineSequence().map { it.trim() }.firstOrNull { it.startsWith("http") } ?: return null
             val mime = if ("mime=audio%2Fwebm" in url || "mime=audio/webm" in url) "audio/webm" else "audio/mp4"
             StreamCandidate(url, mime, BROWSER_UA, videoId, "yt-dlp")
@@ -249,7 +257,7 @@ object RadioMediaResolver {
             for ((label, target) in strategies) {
                 currentCoroutineContext().ensureActive()
                 onStage("yt-dlp:$label")
-                val hit = downloadViaYtDlp(aDir, token, target, quality, label, isDirectId = (label == "yt-id"), diag = diag)
+                val hit = downloadViaYtDlp(aDir, token, target, quality, label, isDirectId = (label == "yt-id"), diag = diag, onStage = onStage)
                 if (hit != null) {
                     chosenFile = hit
                     chosenSrc = "yt-dlp:$label"
@@ -314,7 +322,8 @@ object RadioMediaResolver {
         quality: String,
         label: String,
         isDirectId: Boolean,
-        diag: MutableList<String>
+        diag: MutableList<String>,
+        onStage: (String) -> Unit = {}
     ): File? {
         val procId = "radio_dl_${procCounter.incrementAndGet()}"
         activeProcId.set(procId)
@@ -327,7 +336,10 @@ object RadioMediaResolver {
             addOption("--force-ipv4")
             addOption("--no-check-certificates")
             addOption("--no-warnings")
+            addOption("--extractor-args", "youtube:player_client=android_vr,android,web")
             addOption("--max-filesize", "28M")
+            addOption("--http-chunk-size", "1M")
+            addOption("--concurrent-fragments", "4")
             addOption("--socket-timeout", "8")
             addOption("--retries", "1")
             addOption("--extractor-retries", "0")
@@ -410,6 +422,7 @@ object RadioMediaResolver {
 
     private fun fetchLyrics(artist: String, title: String): String = runCatching {
         val primary = artist.substringBefore(',').trim()
+        fun cleanStr(o: JSONObject, k: String) = if (o.isNull(k)) "" else o.optString(k, "").trim()
         fun get(u: String): String? = metaHttp.newCall(Request.Builder().url(u).header("User-Agent", "ResonaRadio/1.1").build())
             .execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
         val body = get("https://lrclib.net/api/get?artist_name=${URLEncoder.encode(primary, "UTF-8")}&track_name=${URLEncoder.encode(title, "UTF-8")}")
@@ -424,14 +437,14 @@ object RadioMediaResolver {
                 val gT = RadioPluginStore.normKey("", o.optString("trackName"))
                 if (wantA.length >= 3 && gA.isNotEmpty() && !gA.contains(wantA) && !wantA.contains(gA)) continue
                 if (wantT.length >= 4 && gT.isNotEmpty() && !gT.contains(wantT) && !wantT.contains(gT)) continue
-                val sy = o.optString("syncedLyrics").trim()
+                val sy = cleanStr(o, "syncedLyrics")
                 if (sy.contains("[")) return sy
-                if (plain.isEmpty()) plain = o.optString("plainLyrics").trim()
+                if (plain.isEmpty()) plain = cleanStr(o, "plainLyrics")
             }
             plain
         } else {
             val o = JSONObject(body)
-            o.optString("syncedLyrics").trim().ifEmpty { o.optString("plainLyrics").trim() }
+            cleanStr(o, "syncedLyrics").ifEmpty { cleanStr(o, "plainLyrics") }
         }
     }.getOrDefault("")
 }
