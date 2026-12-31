@@ -218,8 +218,8 @@ class PluginInfoActivity : Activity() {
         val (bytes, files) = RadioMediaResolver.cacheStats(this)
         val mb = bytes / (1024L * 1024L)
         scope.launch {
-            val ver = withContext(Dispatchers.IO) { RadioMediaResolver.ytDlpVersion(this@PluginInfoActivity) }
-            statsTv.text = "yt-dlp: $ver\nSaved Radio Likes: $likes\nDisliked tracks: $dis\nCached audio: $files files ($mb MB)"
+            val (ver, qjs) = withContext(Dispatchers.IO) { RadioMediaResolver.ytDlpVersion(this@PluginInfoActivity) to RadioMediaResolver.qjsVersion(this@PluginInfoActivity) }
+            statsTv.text = "yt-dlp: $ver\nqjs: $qjs\nSaved Radio Likes: $likes\nDisliked tracks: $dis\nCached audio: $files files ($mb MB)"
         }
     }
 

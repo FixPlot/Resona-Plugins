@@ -11,8 +11,8 @@ android {
         applicationId = "com.aidj.plugin.radio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "1.1.8"
+        versionCode = 12
+        versionName = "1.1.9"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -47,6 +47,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            pickFirsts += listOf("**/libqjs.so")
         }
         resources {
             excludes += listOf(

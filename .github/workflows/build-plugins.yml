@@ -281,6 +281,43 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Cache fresh quickjs-ng (libqjs.so)
+        id: cache-qjs
+        uses: actions/cache@v4
+        with:
+          path: discovery-radio/src/main/jniLibs
+          key: quickjs-ng-android-v1
+
+      - name: Build fresh quickjs-ng (libqjs.so) for ARM
+        if: steps.cache-qjs.outputs.cache-hit != 'true'
+        run: |
+          NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n1)
+          echo "Using NDK: $NDK"
+          test -n "$NDK"
+          git clone --depth 1 https://github.com/quickjs-ng/quickjs.git /tmp/quickjs-ng
+          cd /tmp/quickjs-ng
+          TARGET=$(grep -oE 'add_executable\((qjs_exe|qjs)\b' CMakeLists.txt | head -n1 | cut -d'(' -f2)
+          TARGET=${TARGET:-qjs_exe}
+          echo "Building CMake target: $TARGET"
+          for ABI in arm64-v8a armeabi-v7a; do
+            cmake -S . -B "build-$ABI" \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI="$ABI" \
+              -DANDROID_PLATFORM=android-26 \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DQJS_BUILD_EXAMPLES=OFF \
+              -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+            cmake --build "build-$ABI" --target "$TARGET" -j"$(nproc)"
+            BIN=$(find "build-$ABI" -maxdepth 2 -type f -name "qjs" | head -n1)
+            test -s "$BIN"
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" "$BIN" || true
+            mkdir -p "$GITHUB_WORKSPACE/discovery-radio/src/main/jniLibs/$ABI"
+            cp "$BIN" "$GITHUB_WORKSPACE/discovery-radio/src/main/jniLibs/$ABI/libqjs.so"
+            file "$GITHUB_WORKSPACE/discovery-radio/src/main/jniLibs/$ABI/libqjs.so"
+            ls -lh "$GITHUB_WORKSPACE/discovery-radio/src/main/jniLibs/$ABI/libqjs.so"
+          done
+
       - name: Decode release keystore (optional)
         env:
           PLUGIN_KEYSTORE_B64: ${{ secrets.PLUGIN_KEYSTORE_B64 }}
@@ -311,6 +348,7 @@ jobs:
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "size=$SIZE" >> "$GITHUB_OUTPUT"
           echo "Built $APK ($SIZE) SHA256=$SHA"
+          unzip -l "$APK" | grep libqjs.so || true
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
