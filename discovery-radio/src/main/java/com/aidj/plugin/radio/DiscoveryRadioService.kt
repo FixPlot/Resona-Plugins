@@ -34,6 +34,7 @@ class DiscoveryRadioService : Service() {
     @Volatile private var lastWaveSeedKey = ""
     @Volatile private var preloadedSeedKey = ""
     @Volatile private var preloadedNext: PreparedRadioTrack? = null
+    private var activeNextJob: Job? = null
     private var preloadJob: Job? = null
 
     private lateinit var messenger: Messenger
@@ -47,19 +48,35 @@ class DiscoveryRadioService : Service() {
                 val data = Bundle(msg.data)
                 when (msg.what) {
                     MSG_PING -> handlePing(reply)
-                    MSG_RESOLVE_RADIO_AUDIO -> scope.launch { handleResolveAudio(data, reply) }
-                    MSG_RADIO_NEXT_TRACK -> scope.launch { handleNextTrack(data, reply) }
-                    MSG_RADIO_FEEDBACK -> scope.launch { handleFeedback(data, reply) }
-                    MSG_RADIO_GET_LIKES -> scope.launch { handleGetLikes(reply) }
-                    MSG_RADIO_CLEAR_CACHE -> scope.launch { handleClearCache(reply) }
+                    MSG_RESOLVE_RADIO_AUDIO -> launchGuarded(reply) { handleResolveAudio(data, reply) }
+                    MSG_RADIO_NEXT_TRACK -> {
+                        preloadJob?.cancel()
+                        activeNextJob?.cancel()
+                        activeNextJob = launchGuarded(reply) { handleNextTrack(data, reply) }
+                    }
+                    MSG_RADIO_FEEDBACK -> launchGuarded(reply) { handleFeedback(data, reply) }
+                    MSG_RADIO_GET_LIKES -> launchGuarded(reply) { handleGetLikes(reply) }
+                    MSG_RADIO_CLEAR_CACHE -> launchGuarded(reply) { handleClearCache(reply) }
                 }
             }
         })
     }
 
+    private fun launchGuarded(reply: Messenger, block: suspend () -> Unit): Job = scope.launch {
+        try {
+            block()
+        } catch (e: CancellationException) {
+            sendErr(reply, "Request replaced")
+            throw e
+        } catch (t: Throwable) {
+            sendErr(reply, "${t.javaClass.simpleName}: ${t.message?.take(90) ?: "internal error"}")
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder = messenger.binder
 
     override fun onDestroy() {
+        activeNextJob?.cancel()
         preloadJob?.cancel()
         scope.cancel()
         super.onDestroy()
@@ -74,6 +91,10 @@ class DiscoveryRadioService : Service() {
         runCatching { reply.send(Message.obtain(null, what).apply { data = b }) }
     }
 
+    private fun sendErr(reply: Messenger, error: String) {
+        sendMsg(reply, MSG_RESULT, Bundle().apply { putBoolean("ok", false); putString("error", error) })
+    }
+
     private fun sendProgress(reply: Messenger, note: String) {
         sendMsg(reply, MSG_PROGRESS, Bundle().apply { putString("note", note) })
     }
@@ -83,12 +104,12 @@ class DiscoveryRadioService : Service() {
         val (_, files) = RadioMediaResolver.cacheStats(this)
         sendMsg(reply, MSG_RESULT, Bundle().apply {
             putBoolean("ok", true)
-            putString("info", "Discovery Radio v1.0.0 · likes=$likes · cached=$files")
+            putString("info", "Discovery Radio v1.0.1 · likes=$likes · cached=$files")
         })
     }
 
     private suspend fun handleResolveAudio(b: Bundle, reply: Messenger) {
-        val hit = runCatching {
+        val hit = withTimeoutOrNull(22_000L) {
             RadioMediaResolver.resolveFirstStream(
                 artist = b.getString("artist").orEmpty(),
                 title = b.getString("title").orEmpty(),
@@ -97,22 +118,19 @@ class DiscoveryRadioService : Service() {
                 videoId = b.getString("videoId").orEmpty(),
                 quality = b.getString("audioQuality").orEmpty().ifBlank { "high" }
             )
-        }.getOrNull()
+        }
         sendMsg(reply, MSG_RESULT, Bundle().apply {
             putBoolean("ok", hit != null)
             if (hit != null) {
-                putString("streamUrl", hit.url)
-                putString("mime", hit.mime)
-                putString("ua", hit.ua)
-                putString("videoId", hit.videoId)
-            } else {
-                putString("error", "No playable stream found")
-            }
+                putString("streamUrl", hit.url); putString("mime", hit.mime)
+                putString("ua", hit.ua); putString("videoId", hit.videoId)
+            } else putString("error", "No playable stream found")
         })
     }
 
     private suspend fun handleNextTrack(b: Bundle, reply: Messenger) {
         val caller = safeCaller(b)
+        val isEn = b.getBoolean("isEn", true)
         val seedArtist = b.getString("seedArtist").orEmpty()
         val seedTitle = b.getString("seedTitle").orEmpty()
         val seedGenre = b.getString("seedGenre").orEmpty()
@@ -131,71 +149,69 @@ class DiscoveryRadioService : Service() {
             }
         }
 
+        val diag = ArrayList<String>(8)
         val waveSeedKey = "${seedArtist.trim()}::${seedTitle.trim()}::${moodPrompt.trim()}::$quality".lowercase(Locale.ROOT)
-        val prepared = waveMutex.withLock {
-            if (clearQueue) {
-                preloadJob?.cancel()
-                preloadedNext = null
-                candidateQueue.clear()
-                lastWaveSeedKey = ""
-            }
-
-            // Instant hit if background preloader already finished the next track for this wave!
-            val ready = preloadedNext
-            if (ready != null && preloadedSeedKey == waveSeedKey && ready.audioFile.exists() && ready.audioFile.length() > 96_000L) {
-                val rk = RadioPluginStore.normKey(ready.artist, ready.title)
-                if (rk !in excludeKeys && !RadioPluginStore.isBlockedKey(rk)) {
+        val prepared = withTimeoutOrNull(38_000L) {
+            waveMutex.withLock {
+                if (clearQueue) {
+                    preloadedNext = null; candidateQueue.clear(); lastWaveSeedKey = ""
+                }
+                val ready = preloadedNext
+                if (ready != null && preloadedSeedKey == waveSeedKey && ready.audioFile.exists() && ready.audioFile.length() > 96_000L) {
+                    val rk = RadioPluginStore.normKey(ready.artist, ready.title)
                     preloadedNext = null
-                    return@withLock ready
-                } else {
+                    if (rk !in excludeKeys && !RadioPluginStore.isBlockedKey(rk)) return@withLock ready
+                } else if (ready != null) {
                     preloadedNext = null
                 }
-            }
 
-            if (candidateQueue.size < 3 || (waveSeedKey != lastWaveSeedKey && candidateQueue.size < 6)) {
-                sendProgress(reply, "Подбираю волну...")
-                val fresh = RadioWaveCurator.buildWave(
-                    http = RadioMediaResolver.http,
-                    seedArtist = seedArtist,
-                    seedTitle = seedTitle,
-                    seedGenre = seedGenre,
-                    moodPrompt = moodPrompt,
-                    extraSeedsJson = extraSeedsJson,
-                    aiCandidatesJson = aiCandsJson,
-                    excludeKeys = excludeKeys
-                )
-                lastWaveSeedKey = waveSeedKey
-                val queuedKeys = candidateQueue.mapTo(HashSet()) { RadioPluginStore.normKey(it.artist, it.title) }
-                fresh.forEach { c ->
-                    val k = RadioPluginStore.normKey(c.artist, c.title)
-                    if (k.isNotEmpty() && queuedKeys.add(k)) candidateQueue.addLast(c)
+                if (candidateQueue.size < 3 || (waveSeedKey != lastWaveSeedKey && candidateQueue.size < 6)) {
+                    sendProgress(reply, if (isEn) "Tuning wave..." else "Подбираю волну...")
+                    val fresh = withTimeoutOrNull(14_000L) {
+                        RadioWaveCurator.buildWave(
+                            http = RadioMediaResolver.metaHttp,
+                            seedArtist = seedArtist, seedTitle = seedTitle, seedGenre = seedGenre,
+                            moodPrompt = moodPrompt, extraSeedsJson = extraSeedsJson,
+                            aiCandidatesJson = aiCandsJson, excludeKeys = excludeKeys
+                        )
+                    }.orEmpty()
+                    if (fresh.isEmpty()) diag.add("wave=0")
+                    lastWaveSeedKey = waveSeedKey
+                    val queuedKeys = candidateQueue.mapTo(HashSet()) { RadioPluginStore.normKey(it.artist, it.title) }
+                    fresh.forEach { c ->
+                        val k = RadioPluginStore.normKey(c.artist, c.title)
+                        if (k.isNotEmpty() && queuedKeys.add(k)) candidateQueue.addLast(c)
+                    }
                 }
-            }
 
-            var built: PreparedRadioTrack? = null
-            var tries = 0
-            while (tries < 6 && built == null && candidateQueue.isNotEmpty()) {
-                currentCoroutineContext().ensureActive()
-                val cand = candidateQueue.removeFirst()
-                val k = RadioPluginStore.normKey(cand.artist, cand.title)
-                if (k.isEmpty() || k in excludeKeys || RadioPluginStore.isBlockedKey(k)) continue
-                tries++
-                sendProgress(reply, "Загружаю: ${cand.artist} — ${cand.title}")
-                built = RadioMediaResolver.prepareTrack(this@DiscoveryRadioService, cand, quality)
+                var built: PreparedRadioTrack? = null
+                var tries = 0
+                while (tries < 3 && built == null && candidateQueue.isNotEmpty()) {
+                    currentCoroutineContext().ensureActive()
+                    val cand = candidateQueue.removeFirst()
+                    val k = RadioPluginStore.normKey(cand.artist, cand.title)
+                    if (k.isEmpty() || k in excludeKeys || RadioPluginStore.isBlockedKey(k)) continue
+                    tries++
+                    sendProgress(reply, (if (isEn) "Loading: " else "Загружаю: ") + "${cand.artist} — ${cand.title}")
+                    built = withTimeoutOrNull(16_000L) {
+                        runCatching { RadioMediaResolver.prepareTrack(this@DiscoveryRadioService, cand, quality, diag) }
+                            .onFailure { diag.add(it.javaClass.simpleName.take(18)) }
+                            .getOrNull()
+                    }
+                    if (built == null) diag.add("t$tries:timeout")
+                }
+                built
             }
-            built
         }
 
         if (prepared == null) {
-            sendMsg(reply, MSG_RESULT, Bundle().apply {
-                putBoolean("ok", false)
-                putString("error", "Не удалось подобрать/загрузить трек (проверь интернет/VPN)")
-            })
+            val detail = diag.distinct().takeLast(3).joinToString(", ").ifBlank { "timeout" }
+            val msg = if (isEn) "Couldn't load track ($detail)" else "Не удалось загрузить трек ($detail)"
+            sendErr(reply, msg)
             return
         }
 
         RadioPluginStore.markServed(this, prepared.artist, prepared.title)
-
         val audioUri = FileProvider.getUriForFile(this, AUTHORITY, prepared.audioFile)
         grantUriPermission(caller, audioUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         val artUri = prepared.artFile?.takeIf { it.exists() && it.length() > 512L }?.let { f ->
@@ -206,38 +222,34 @@ class DiscoveryRadioService : Service() {
 
         sendMsg(reply, MSG_RESULT, Bundle().apply {
             putBoolean("ok", true)
-            putString("artist", prepared.artist)
-            putString("title", prepared.title)
-            putString("album", prepared.album)
-            putLong("durationMs", prepared.durationMs)
-            putString("videoId", prepared.videoId)
-            putString("artworkUrl", prepared.artworkUrl)
-            putString("sourceLabel", prepared.sourceLabel)
-            putString("audioUri", audioUri.toString())
+            putString("artist", prepared.artist); putString("title", prepared.title)
+            putString("album", prepared.album); putLong("durationMs", prepared.durationMs)
+            putString("videoId", prepared.videoId); putString("artworkUrl", prepared.artworkUrl)
+            putString("sourceLabel", prepared.sourceLabel); putString("audioUri", audioUri.toString())
             putString("audioExt", prepared.audioExt)
             if (artUri != null) putString("artUri", artUri.toString())
             putString("lrcText", prepared.lrcText)
         })
 
-        // Quietly warm up 1 next track in background for instant next-track handoff
         scheduleBackgroundPreload(waveSeedKey, quality, excludeKeys)
     }
 
     private fun scheduleBackgroundPreload(seedKey: String, quality: String, excludeKeys: Set<String>) {
         if (preloadJob?.isActive == true || preloadedNext != null) return
         preloadJob = scope.launch {
-            delay(1800L)
-            waveMutex.withLock {
-                if (preloadedNext != null || candidateQueue.isEmpty()) return@withLock
-                val nextCand = candidateQueue.firstOrNull { c ->
-                    val k = RadioPluginStore.normKey(c.artist, c.title)
-                    k.isNotEmpty() && k !in excludeKeys && !RadioPluginStore.isBlockedKey(k)
-                } ?: return@withLock
-                candidateQueue.remove(nextCand)
-                val ready = runCatching { RadioMediaResolver.prepareTrack(this@DiscoveryRadioService, nextCand, quality) }.getOrNull()
-                if (ready != null) {
-                    preloadedSeedKey = seedKey
-                    preloadedNext = ready
+            delay(2_200L)
+            withTimeoutOrNull(20_000L) {
+                waveMutex.withLock {
+                    if (preloadedNext != null || candidateQueue.isEmpty()) return@withLock
+                    val nextCand = candidateQueue.firstOrNull { c ->
+                        val k = RadioPluginStore.normKey(c.artist, c.title)
+                        k.isNotEmpty() && k !in excludeKeys && !RadioPluginStore.isBlockedKey(k)
+                    } ?: return@withLock
+                    candidateQueue.remove(nextCand)
+                    val ready = runCatching {
+                        RadioMediaResolver.prepareTrack(this@DiscoveryRadioService, nextCand, quality, ArrayList())
+                    }.getOrNull()
+                    if (ready != null) { preloadedSeedKey = seedKey; preloadedNext = ready }
                 }
             }
         }
@@ -248,13 +260,7 @@ class DiscoveryRadioService : Service() {
         val artist = b.getString("artist").orEmpty()
         val title = b.getString("title").orEmpty()
         val counts = when (action) {
-            "like" -> RadioPluginStore.addLike(
-                this, artist, title,
-                b.getString("album").orEmpty(),
-                b.getLong("durationMs", 0L),
-                b.getString("videoId").orEmpty(),
-                b.getString("artworkUrl").orEmpty()
-            )
+            "like" -> RadioPluginStore.addLike(this, artist, title, b.getString("album").orEmpty(), b.getLong("durationMs", 0L), b.getString("videoId").orEmpty(), b.getString("artworkUrl").orEmpty())
             "unlike" -> RadioPluginStore.removeLike(this, artist, title)
             "dislike" -> {
                 val badArt = RadioPluginStore.primaryArtistLow(artist)
@@ -273,9 +279,7 @@ class DiscoveryRadioService : Service() {
             else -> RadioPluginStore.counts()
         }
         sendMsg(reply, MSG_RESULT, Bundle().apply {
-            putBoolean("ok", true)
-            putInt("likedCount", counts.first)
-            putInt("dislikedCount", counts.second)
+            putBoolean("ok", true); putInt("likedCount", counts.first); putInt("dislikedCount", counts.second)
         })
     }
 
@@ -284,11 +288,8 @@ class DiscoveryRadioService : Service() {
         val (_, disCnt) = RadioPluginStore.counts()
         val (bytes, files) = RadioMediaResolver.cacheStats(this)
         sendMsg(reply, MSG_RESULT, Bundle().apply {
-            putBoolean("ok", true)
-            putString("likesJson", json)
-            putInt("dislikedCount", disCnt)
-            putLong("cacheBytes", bytes)
-            putInt("cacheFiles", files)
+            putBoolean("ok", true); putString("likesJson", json)
+            putInt("dislikedCount", disCnt); putLong("cacheBytes", bytes); putInt("cacheFiles", files)
         })
     }
 

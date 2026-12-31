@@ -3,7 +3,10 @@ package com.aidj.plugin.radio
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -46,11 +49,20 @@ object RadioMediaResolver {
         "tutorial", "piano cover", "guitar cover", "8d audio", "bass boosted"
     )
 
+    val metaHttp: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(8, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+    }
+
     val http: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(24, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(16, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
     }
@@ -62,7 +74,7 @@ object RadioMediaResolver {
         if (npInited.get()) return
         synchronized(npLock) {
             if (npInited.get()) return
-            NewPipe.init(OkHttpNewPipeDownloader(http))
+            NewPipe.init(OkHttpNewPipeDownloader(metaHttp))
             npInited.set(true)
         }
     }
@@ -107,12 +119,12 @@ object RadioMediaResolver {
 
     suspend fun resolveFirstStream(artist: String, title: String, album: String, durationMs: Long, videoId: String, quality: String): StreamCandidate? {
         val cand = RadioCandidate(artist, title, album, "", durationMs, videoId)
-        return resolveStreamCandidates(cand, quality).firstOrNull()
+        return resolveStreamCandidates(cand, quality, ArrayList()).firstOrNull()
     }
 
-    suspend fun prepareTrack(ctx: Context, rawCand: RadioCandidate, quality: String): PreparedRadioTrack? {
+    suspend fun prepareTrack(ctx: Context, rawCand: RadioCandidate, quality: String, diag: MutableList<String>): PreparedRadioTrack? {
         val app = ctx.applicationContext
-        val cand = RadioWaveCurator.enrichWithItunes(http, rawCand)
+        val cand = withTimeoutOrNull(4_500L) { RadioWaveCurator.enrichWithItunes(metaHttp, rawCand) } ?: rawCand
         val token = stableToken(cand.artist, cand.title)
         val aDir = audioDir(app)
 
@@ -123,17 +135,21 @@ object RadioMediaResolver {
         var chosenSrc = "cache"
 
         if (chosenFile == null) {
-            val streams = resolveStreamCandidates(cand, quality)
+            val streams = resolveStreamCandidates(cand, quality, diag)
+            if (streams.isEmpty()) diag.add("no-streams")
             for (sc in streams) {
                 currentCoroutineContext().ensureActive()
                 val ext = extForMime(sc.mime)
                 val outF = File(aDir, "trk_${token}.$ext")
-                if (downloadStream(sc.url, sc.ua, outF)) {
+                val ok = withTimeoutOrNull(18_000L) { downloadStream(sc.url, sc.ua, outF) } == true
+                if (ok) {
                     chosenFile = outF
                     chosenExt = ext
                     if (sc.videoId.length == 11) chosenVid = sc.videoId
                     chosenSrc = sc.sourceLabel
                     break
+                } else {
+                    diag.add("dl-fail:${sc.sourceLabel}")
                 }
             }
         }
@@ -142,13 +158,20 @@ object RadioMediaResolver {
         val artUrl = cand.artworkUrl.ifBlank {
             if (chosenVid.length == 11) "https://i.ytimg.com/vi/$chosenVid/hqdefault.jpg" else ""
         }
-        val artFile = File(artDir(app), "art_${token}.jpg").let { f ->
-            if (f.exists() && f.length() > 512L) f
-            else if (artUrl.startsWith("http") && downloadBytes(artUrl, f, 4_000_000)) f
-            else null
+        val (artFile, lrc) = coroutineScope {
+            val artDef = async {
+                withTimeoutOrNull(4_500L) {
+                    File(artDir(app), "art_${token}.jpg").let { f ->
+                        if (f.exists() && f.length() > 512L) f
+                        else if (artUrl.startsWith("http") && downloadBytes(artUrl, f, 4_000_000)) f
+                        else null
+                    }
+                }
+            }
+            val lrcDef = async { withTimeoutOrNull(4_500L) { fetchLyrics(cand.artist, cand.title) }.orEmpty() }
+            artDef.await() to lrcDef.await()
         }
 
-        val lrc = fetchLyrics(cand.artist, cand.title)
         trimCache(app, protectPrefix = "trk_${token}")
         return PreparedRadioTrack(
             artist = cand.artist,
@@ -165,7 +188,7 @@ object RadioMediaResolver {
         )
     }
 
-    private suspend fun resolveStreamCandidates(cand: RadioCandidate, quality: String): List<StreamCandidate> {
+    private suspend fun resolveStreamCandidates(cand: RadioCandidate, quality: String, diag: MutableList<String>): List<StreamCandidate> {
         ensureNewPipeInit()
         val out = ArrayList<StreamCandidate>(6)
         val yt = ServiceList.YouTube
@@ -178,7 +201,7 @@ object RadioMediaResolver {
                 if (isAcceptable(ext.name.orEmpty(), ext.length, cand)) {
                     out.addAll(pickOrderedStreams(ext.audioStreams, quality, "yt-direct", cand.ytVideoId))
                 }
-            }
+            }.onFailure { diag.add("yt-id:${it.javaClass.simpleName.take(18)}") }
             if (out.isNotEmpty()) return out
         }
 
@@ -233,7 +256,7 @@ object RadioMediaResolver {
         runCatching {
             val q = URLEncoder.encode("${cand.artist.substringBefore(',').trim()} ${cand.title}", "UTF-8")
             val req = Request.Builder().url("https://api.audius.co/v1/tracks/search?query=$q&app_name=Resona").header("User-Agent", "ResonaRadio/1.0").build()
-            val body = http.newCall(req).execute().use { r -> if (r.isSuccessful) r.body?.string() else null } ?: return@runCatching
+            val body = metaHttp.newCall(req).execute().use { r -> if (r.isSuccessful) r.body?.string() else null } ?: return@runCatching
             val arr = JSONObject(body).optJSONArray("data") ?: return@runCatching
             val wantT = RadioPluginStore.normKey("", cand.title)
             for (i in 0 until minOf(5, arr.length())) {
@@ -330,7 +353,7 @@ object RadioMediaResolver {
 
     private fun downloadBytes(url: String, outFile: File, maxBytes: Int): Boolean = runCatching {
         val req = Request.Builder().url(url).header("User-Agent", BROWSER_UA).build()
-        http.newCall(req).execute().use { r ->
+        metaHttp.newCall(req).execute().use { r ->
             if (!r.isSuccessful) return false
             val b = r.body?.bytes() ?: return false
             if (b.size in 512..maxBytes) { outFile.writeBytes(b); true } else false
@@ -339,7 +362,7 @@ object RadioMediaResolver {
 
     private fun fetchLyrics(artist: String, title: String): String = runCatching {
         val primary = artist.substringBefore(',').trim()
-        fun get(u: String): String? = http.newCall(Request.Builder().url(u).header("User-Agent", "ResonaRadio/1.0").build())
+        fun get(u: String): String? = metaHttp.newCall(Request.Builder().url(u).header("User-Agent", "ResonaRadio/1.0").build())
             .execute().use { r -> if (r.isSuccessful) r.body?.string() else null }
         val body = get("https://lrclib.net/api/get?artist_name=${URLEncoder.encode(primary, "UTF-8")}&track_name=${URLEncoder.encode(title, "UTF-8")}")
             ?: get("https://lrclib.net/api/search?q=${URLEncoder.encode("$title $primary", "UTF-8")}") ?: return ""
